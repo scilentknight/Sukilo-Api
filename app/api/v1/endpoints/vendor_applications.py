@@ -35,6 +35,11 @@ def create_application(
     service: Annotated[VendorApplicationService, Depends(get_application_service)],
 ) -> ApplicationResponse:
     """Create a draft seller application for one country."""
+    print("Country Code", payload.country_code)
+    print("Leagal Name", payload.legal_name)
+    print("Display Name", payload.display_name)
+    print("Vendor Type", payload.vendor_type)
+    print("Vendor ID", payload.vendor_id)
     view = commit_vendor(
         db,
         lambda: service.create_draft(
