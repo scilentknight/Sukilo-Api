@@ -35,11 +35,6 @@ def create_application(
     service: Annotated[VendorApplicationService, Depends(get_application_service)],
 ) -> ApplicationResponse:
     """Create a draft seller application for one country."""
-    print("Country Code", payload.country_code)
-    print("Leagal Name", payload.legal_name)
-    print("Display Name", payload.display_name)
-    print("Vendor Type", payload.vendor_type)
-    print("Vendor ID", payload.vendor_id)
     view = commit_vendor(
         db,
         lambda: service.create_draft(
@@ -127,6 +122,17 @@ def submit_application(
     return _application_response(view)
 
 
+@router.get("/applications", response_model=list[ApplicationResponse])
+def list_own_applications(
+    context: Annotated[AuthContext, Depends(require_authenticated)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[VendorApplicationService, Depends(get_application_service)],
+) -> list[ApplicationResponse]:
+    """List the signed-in user's own seller applications."""
+    views = commit_vendor(db, lambda: service.list_own_applications(context))
+    return [_application_response(view) for view in views]
+
+
 @router.get("/applications/{vendor_country_id}", response_model=ApplicationResponse)
 def read_application(
     vendor_country_id: UUID,
@@ -164,6 +170,7 @@ def _application_response(view: ApplicationView) -> ApplicationResponse:
         vendor_id=view.vendor_id,
         vendor_country_id=view.vendor_country_id,
         country_id=view.country_id,
+        country_code=view.country_code,
         legal_name=view.legal_name,
         display_name=view.display_name,
         vendor_type=view.vendor_type,

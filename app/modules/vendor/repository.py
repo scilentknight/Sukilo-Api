@@ -89,6 +89,21 @@ class VendorRepository:
         )
         return list(self.db.scalars(statement))
 
+    def list_vendors_for_user(self, user_id: UUID) -> list[Vendor]:
+        """Return organizations owned by or employing one user."""
+        member_vendor_ids = select(VendorMember.vendor_id).where(
+            VendorMember.user_id == user_id,
+        )
+        statement = (
+            select(Vendor)
+            .where(
+                (Vendor.created_by_user_id == user_id)
+                | (Vendor.vendor_id.in_(member_vendor_ids))
+            )
+            .order_by(Vendor.created_at.desc())
+        )
+        return list(self.db.scalars(statement))
+
     def add_vendor(self, vendor: Vendor) -> None:
         """Stage one organization row.
 
@@ -104,6 +119,10 @@ class VendorRepository:
             country: Country application to insert.
         """
         self.db.add(country)
+
+    def flush(self) -> None:
+        """Flush staged changes to the active transaction."""
+        self.db.flush()
 
     def get_country_for_market(
         self,
@@ -487,4 +506,11 @@ class VendorRepository:
         )
         if for_update:
             statement = statement.with_for_update()
+        return list(self.db.scalars(statement))
+
+    def list_payouts(self, vendor_country_id: UUID) -> list[VendorPayoutAccount]:
+        """Return payout accounts for one country application."""
+        statement = select(VendorPayoutAccount).where(
+            VendorPayoutAccount.vendor_country_id == vendor_country_id,
+        )
         return list(self.db.scalars(statement))

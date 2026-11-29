@@ -68,4 +68,5 @@ class VendorFoundationService:
         )
         self.repository.add_vendor(vendor)
         self.repository.add_country(country)
+        self.repository.flush()
         return country

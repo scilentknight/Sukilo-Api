@@ -59,6 +59,7 @@ class ApplicationView:
     payout_enabled: bool
     version: int
     documents: tuple[DocumentView, ...]
+    country_code: str | None = None
 
 
 class AccountReader(Protocol):
@@ -178,6 +179,7 @@ class VendorApplicationService:
             verification_status=VerificationStatus.PENDING,
         )
         self.repository.add_document(document)
+        self.repository.flush()
         return _document_view(document)
 
     def submit(
@@ -215,6 +217,14 @@ class VendorApplicationService:
         country.payout_enabled = False
         country.version += 1
         return self._view(vendor, country)
+
+    def list_own_applications(self, actor: AuthContext) -> list[ApplicationView]:
+        """Return all seller country applications owned by or employing the actor."""
+        views: list[ApplicationView] = []
+        for vendor in self.repository.list_vendors_for_user(actor.user_id):
+            for country in self.repository.list_countries_for_vendor(vendor.vendor_id):
+                views.append(self._view(vendor, country))
+        return views
 
     def get_application(
         self,
@@ -308,10 +318,16 @@ class VendorApplicationService:
             _document_view(document)
             for document in self.repository.list_documents(country.vendor_country_id)
         )
+        country_code: str | None = None
+        try:
+            country_code = self.countries.resolve_country_id(country.country_id).code
+        except (KeyError, ValueError, UnicodeError):
+            country_code = None
         return ApplicationView(
             vendor_id=vendor.vendor_id,
             vendor_country_id=country.vendor_country_id,
             country_id=country.country_id,
+            country_code=country_code,
             legal_name=vendor.legal_name,
             display_name=vendor.display_name,
             vendor_type=vendor.vendor_type,

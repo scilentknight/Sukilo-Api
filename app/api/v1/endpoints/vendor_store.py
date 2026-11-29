@@ -3,7 +3,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.auth_context import AuthContext
@@ -16,6 +16,7 @@ from app.modules.vendor.schemas import (
     StoreCountryRequest,
     StoreResponse,
     StoreUpsertRequest,
+    VendorOverviewResponse,
     WarehouseCreateRequest,
     WarehouseResponse,
 )
@@ -27,6 +28,30 @@ from app.modules.vendor.storefront import (
 )
 
 router = APIRouter(prefix="/vendor", tags=["Vendor store"])
+
+
+@router.get("/overview", response_model=VendorOverviewResponse)
+def get_vendor_overview(
+    vendor_id: Annotated[UUID, Query()],
+    country_code: Annotated[str, Query(min_length=2, max_length=2)],
+    context: Annotated[AuthContext, Depends(require_authenticated)],
+    db: Annotated[Session, Depends(get_db)],
+    service: Annotated[VendorStorefrontService, Depends(get_storefront_service)],
+) -> VendorOverviewResponse:
+    """Return store, payout accounts, and warehouses for one approved vendor market."""
+    store_view, payouts, warehouses = commit_vendor(
+        db,
+        lambda: service.get_overview(
+            context,
+            vendor_id=vendor_id,
+            country_code=country_code,
+        ),
+    )
+    return VendorOverviewResponse(
+        store=_store_response(store_view) if store_view is not None else None,
+        payout_accounts=[_payout_response(p) for p in payouts],
+        warehouses=[_warehouse_response(w) for w in warehouses],
+    )
 
 
 @router.put("/stores", response_model=StoreResponse)

@@ -64,6 +64,7 @@ class ApplicationResponse(BaseModel):
     vendor_id: UUID
     vendor_country_id: UUID
     country_id: UUID
+    country_code: str | None = None
     legal_name: str
     display_name: str
     vendor_type: VendorType
@@ -200,4 +201,12 @@ class WarehouseResponse(BaseModel):
     code: str
     status: StorefrontStatus
     fulfillment_enabled: bool
+
+
+class VendorOverviewResponse(BaseModel):
+    """Expose the vendor store, payouts, and warehouses for one market."""
+
+    store: StoreResponse | None
+    payout_accounts: list[PayoutAccountResponse]
+    warehouses: list[WarehouseResponse]
 

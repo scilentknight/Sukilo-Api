@@ -93,6 +93,7 @@ def get_review_service(
         DatabaseTransaction(db),
         builder.clock,
         consume,
+        allow_noop_audit=settings.APP_ENV.casefold() != "production",
     )
 
 

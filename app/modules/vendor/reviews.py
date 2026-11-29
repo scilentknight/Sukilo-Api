@@ -42,6 +42,8 @@ class VendorReviewService:
         transaction: DatabaseTransaction,
         clock: Callable[[], datetime],
         consume_step_up: StepUpConsumer,
+        *,
+        allow_noop_audit: bool = False,
     ) -> None:
         """Initialize review dependencies."""
         self.repository = repository
@@ -53,6 +55,7 @@ class VendorReviewService:
         self.transaction = transaction
         self.clock = clock
         self.consume_step_up = consume_step_up
+        self.allow_noop_audit = allow_noop_audit
 
     def list_queue(
         self,
@@ -190,8 +193,8 @@ class VendorReviewService:
         return _queue_view(vendor, country)
 
     def _require_audit(self) -> None:
-        """Refuse approval evidence that would be discarded."""
-        if isinstance(self.audit, NoOpAuditWriter):
+        """Refuse approval evidence that would be discarded in production."""
+        if isinstance(self.audit, NoOpAuditWriter) and not self.allow_noop_audit:
             raise VendorServiceError(503, "Audit writer is unavailable.")
 
     def _lock_decidable(self, vendor_country_id: UUID):

@@ -89,6 +89,34 @@ class VendorStorefrontService:
         self.transaction = transaction
         self.clock = clock
 
+    def get_overview(
+        self,
+        actor: AuthContext,
+        *,
+        vendor_id: UUID,
+        country_code: str,
+    ) -> tuple[StoreView | None, list[PayoutView], list[WarehouseView]]:
+        """Return store, payout accounts, and warehouses for one approved vendor market."""
+        country_id = _country_id(self.countries, country_code)
+        self._require(actor, "vendor.store.write", country_id, vendor_id)
+        country = self._approved_country(vendor_id, country_id)
+        store = self.repository.get_store_for_vendor_country(vendor_id, country_id)
+        store_view: StoreView | None = None
+        if store is not None:
+            locale = _default_locale(self.countries, country_id)
+            translation = self.repository.get_translation(store.store_id, locale)
+            if translation is not None:
+                store_view = _store_view(store, country, translation)
+        payouts = [
+            _payout_view(p)
+            for p in self.repository.list_payouts(country.vendor_country_id)
+        ]
+        warehouses = [
+            _warehouse_view(w)
+            for w in self.repository.list_warehouses(vendor_id, country_id)
+        ]
+        return store_view, payouts, warehouses
+
     def save_store(
         self,
         actor: AuthContext,
