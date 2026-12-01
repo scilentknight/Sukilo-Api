@@ -22,10 +22,18 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "./data/uploads"
     MAX_UPLOAD_MB: int = 10
     SEARCH_MIN_SIMILARITY: float = 0.50
+    # CORS_ORIGINS: list[str] = [
+    #     "http://localhost:3000",
+    #     "http://127.0.0.1:3000",
+    #     "http://192.168.1.65:3000",
+    # ]
     CORS_ORIGINS: list[str] = [
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://192.168.1.65:3000",
+    "https://sukilo.globaltechsolution.com.np",
+    "http://sukilo.globaltechsolution.com.np",
+    "https://sukiloapi.globaltechsolution.com.np",
+    "http://sukiloapi.globaltechsolution.com.np",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
     ]
     JWT_ISSUER: str = "http://localhost:8000"
     JWT_AUDIENCE: str = "sukilo-api"
