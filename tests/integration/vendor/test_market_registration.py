@@ -1,6 +1,5 @@
 """Verify signup and seller country onboarding against a migrated database."""
 
-import base64
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -408,13 +407,13 @@ def test_company_application_enforces_private_country_policy(
     assert business.headers["Cache-Control"] == "no-store"
     sample = b"synthetic seller evidence"
     for kind in ("REGISTRATION", "TAX", "OWNER_ID", "BANK"):
-        payload = {
-            "document_type": kind, "content_base64": base64.b64encode(sample).decode(),
-            "media_type": "application/pdf",
-        }
+        payload = {"document_type": kind}
         if kind == "OWNER_ID":
             payload["owner_id_kind"] = "PASSPORT"
-        upload = client.post(path + "/documents", headers=headers, json=payload)
+        upload = client.post(
+            path + "/documents", headers=headers, data=payload,
+            files={"file": ("sample.pdf", sample, "application/pdf")},
+        )
         assert upload.status_code == 201, upload.text
         assert "storage_key" not in upload.json()
     content_path = f"{path}/documents/{upload.json()['vendor_document_id']}/content"
@@ -425,6 +424,10 @@ def test_company_application_enforces_private_country_policy(
     assert _verify(client, _register(client, other, vendor=False), "REGISTER").status_code == 200
     outside = _login(client, other)
     assert client.get(content_path, headers=outside).status_code == 404
+    assert client.post(
+        path + "/documents", headers=outside, data={"document_type": "REGISTRATION"},
+        files={"file": ("sample.pdf", sample, "application/pdf")},
+    ).status_code == 404
     assert client.get(path + "/business-details", headers=outside).status_code == 404
     assert client.post(path + "/submit", headers=headers, json=submit | {"policy_version": 2}).status_code == 409
     accepted = client.post(path + "/submit", headers=headers, json=submit)
@@ -477,28 +480,28 @@ def test_uae_seller_submission_checks_licence_and_conditional_vat(
         details["vat_registration_no"] = "100000000000001"
     saved = client.put(path + "/business-details", headers=headers, json=details)
     assert saved.status_code == 200, saved.text
-    upload = {"media_type": "application/pdf", "content_base64": "RGVtbw=="}
+    files = {"file": ("sample.pdf", b"Demo", "application/pdf")}
     expired = (clock.now - timedelta(days=1)).isoformat()
     valid_until = (clock.now + timedelta(days=45)).isoformat()
     for metadata in (
         {"document_type": "REGISTRATION", "expires_at": expired},
         {"document_type": "REGISTRATION"},
     ):
-        response = client.post(path + "/documents", headers=headers, json=upload | metadata)
+        response = client.post(path + "/documents", headers=headers, data=metadata, files=files)
         assert response.status_code == 422
     for metadata in (
         {"document_type": "REGISTRATION", "expires_at": valid_until},
         {"document_type": "OWNER_ID", "owner_id_kind": "EMIRATES_ID", "expires_at": valid_until},
         {"document_type": "BANK"},
     ):
-        response = client.post(path + "/documents", headers=headers, json=upload | metadata)
+        response = client.post(path + "/documents", headers=headers, data=metadata, files=files)
         assert response.status_code == 201, response.text
     if vat_registered:
         missing_certificate = client.post(path + "/submit", headers=headers, json=submit)
         assert missing_certificate.status_code == 422
         assert "TAX" in missing_certificate.json()["detail"]["message"]
         certificate = client.post(
-            path + "/documents", headers=headers, json=upload | {"document_type": "TAX"},
+            path + "/documents", headers=headers, data={"document_type": "TAX"}, files=files,
         )
         assert certificate.status_code == 201, certificate.text
     result = client.post(path + "/submit", headers=headers, json=submit)

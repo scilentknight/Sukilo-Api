@@ -1,6 +1,5 @@
 """Test seller application rules without granting a badge."""
 
-import base64
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -173,7 +172,7 @@ def test_submit_does_not_grant_vendor_owner() -> None:
         created.vendor_country_id,
         document_type=DocumentType.REGISTRATION,
         document_number="REG-SECRET",
-        content_base64=base64.b64encode(b"certificate").decode(),
+        content=b"certificate",
         media_type="application/pdf",
     )
     grants = Grants()
@@ -241,7 +240,7 @@ def test_document_view_has_no_storage_key() -> None:
         created.vendor_country_id,
         document_type=DocumentType.REGISTRATION,
         document_number="REG-SECRET",
-        content_base64=base64.b64encode(b"certificate").decode(),
+        content=b"certificate",
         media_type="application/pdf",
     )
     assert view.verification_status is VerificationStatus.PENDING

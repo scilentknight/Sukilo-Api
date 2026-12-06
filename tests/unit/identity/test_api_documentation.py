@@ -133,6 +133,19 @@ def test_swagger_displays_actual_defaults_constraints_and_errors_inline() -> Non
     assert issue["loc"] == ["body", "email"] and issue["type"] == "missing"
 
 
+def test_swagger_offers_a_file_picker_for_seller_evidence() -> None:
+    """Document a single multipart request with a required binary file."""
+    spec = app.openapi()
+    endpoint = spec["paths"]["/api/v1/vendor/applications/{vendor_country_id}/documents"]["post"]
+    content = endpoint["requestBody"]["content"]
+    assert set(content) == {"multipart/form-data"}
+    multipart = content["multipart/form-data"]["schema"]
+    assert set(multipart["required"]) == {"file", "document_type"}
+    assert multipart["properties"]["file"]["format"] == "binary"
+    assert "content_base64" not in multipart["properties"]
+    assert "| `file` | Yes | file |" in endpoint["description"]
+
+
 def test_validation_error_explains_the_field_without_reflecting_input() -> None:
     """Show an actionable error on a non-auth endpoint too."""
     client = TestClient(app)

@@ -5,6 +5,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response, status
 
+from app.api.v1.seller_document_upload import (
+    SellerDocumentUpload,
+    parse_seller_document_upload,
+    seller_document_request_body,
+)
 from app.core.api_routes import PrivateValidationRoute
 from app.core.auth_context import AuthContext
 from app.core.database import get_db
@@ -22,7 +27,6 @@ from app.modules.vendor.schemas import (
     ApplicationUpdateRequest,
     BusinessDetailsResponse,
     BusinessDetailsUpdateRequest,
-    DocumentCreateRequest,
     DocumentResponse,
     SubmitApplicationRequest,
 )
@@ -97,26 +101,33 @@ def update_application(
     "/applications/{vendor_country_id}/documents",
     response_model=DocumentResponse,
     status_code=status.HTTP_201_CREATED,
+    openapi_extra=seller_document_request_body(),
+    responses={
+        400: {"description": "The multipart request could not be read."},
+        413: {"description": "The uploaded file exceeds 10 MiB."},
+        415: {"description": "Send the file as multipart/form-data."},
+    },
 )
 def add_document(
     vendor_country_id: UUID,
-    payload: DocumentCreateRequest,
     context: Annotated[AuthContext, Depends(require_authenticated)],
+    upload: Annotated[SellerDocumentUpload, Depends(parse_seller_document_upload)],
     db: Annotated[Session, Depends(get_db)],
     service: Annotated[VendorApplicationService, Depends(get_application_service)],
 ) -> DocumentResponse:
-    """Store document metadata and hide the storage key."""
+    """Upload one private document using the file picker and document fields."""
+    metadata = upload.metadata
     view = commit_vendor(
         db,
         lambda: service.add_document(
             context,
             vendor_country_id,
-            document_type=payload.document_type,
-            document_number=payload.document_number,
-            content_base64=payload.content_base64,
-            media_type=payload.media_type,
-            owner_id_kind=payload.owner_id_kind,
-            expires_at=payload.expires_at,
+            document_type=metadata.document_type,
+            document_number=metadata.document_number,
+            content=upload.content,
+            media_type=upload.media_type,
+            owner_id_kind=metadata.owner_id_kind,
+            expires_at=metadata.expires_at,
         ),
     )
     return _document_response(view)

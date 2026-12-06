@@ -1,7 +1,5 @@
 """Save and submit one seller country application."""
 
-import base64
-import binascii
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,7 +31,7 @@ from app.modules.vendor.types import (
 from app.ports.country import CountryReader, CountryReference
 from app.ports.document_storage import DocumentStorage
 
-_MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 _EDITABLE = frozenset({OnboardingStatus.DRAFT, OnboardingStatus.REVIEW})
 _BASELINE_DOCUMENT = {
     VendorType.COMPANY: DocumentType.REGISTRATION,
@@ -190,7 +188,7 @@ class VendorApplicationService:
         *,
         document_type: DocumentType,
         document_number: str | None,
-        content_base64: str,
+        content: bytes,
         media_type: str,
         owner_id_kind: OwnerIdKind | None = None,
         expires_at: datetime | None = None,
@@ -198,7 +196,8 @@ class VendorApplicationService:
         """Store private document bytes and keep only the opaque key."""
         country = self._editable_country(actor, vendor_country_id, None)
         self._validate_document_metadata(country, document_type, owner_id_kind, expires_at)
-        content = _decode_content(content_base64)
+        if not content or len(content) > MAX_DOCUMENT_BYTES:
+            raise VendorServiceError(422, "Document content is invalid.")
         if not media_type.strip():
             raise VendorServiceError(422, "Document media type is required.")
         key = self.storage.put_private(content, media_type)
@@ -486,19 +485,6 @@ def _document_view(document: VendorDocument) -> DocumentView:
         document.owner_id_kind,
         document.expires_at,
     )
-
-
-def _decode_content(content_base64: str) -> bytes:
-    """Decode a bounded document payload."""
-    if len(content_base64) > ((_MAX_DOCUMENT_BYTES + 2) // 3) * 4:
-        raise VendorServiceError(422, "Document content is invalid.")
-    try:
-        content = base64.b64decode(content_base64, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise VendorServiceError(422, "Document content is invalid.") from exc
-    if not content or len(content) > _MAX_DOCUMENT_BYTES:
-        raise VendorServiceError(422, "Document content is invalid.")
-    return content
 
 
 def _business_details(country: VendorCountry) -> BusinessDetailsView:

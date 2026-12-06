@@ -57,18 +57,11 @@ class ApplicationUpdateRequest(BaseModel):
     vendor_type: VendorType | None = None
 
 
-class DocumentCreateRequest(BaseModel):
-    """Describe one private document upload."""
-
-    model_config = ConfigDict(json_schema_extra={"example": {
-        "document_type": "OWNER_ID", "owner_id_kind": "PASSPORT",
-        "content_base64": "RGVtbyBkb2N1bWVudCBvbmx5", "media_type": "text/plain",
-    }})
+class DocumentUploadMetadata(BaseModel):
+    """Describe the metadata fields sent alongside a seller document."""
 
     document_type: DocumentType = Field(description="Use a document type from the country checklist.")
     document_number: Annotated[NonBlankText, Field(max_length=80)] | None = None
-    content_base64: str = Field(min_length=1, description="Raw Base64, without a data: prefix. Limit: 10 MiB decoded.")
-    media_type: MediaType
     owner_id_kind: OwnerIdKind | None = None
     expires_at: AwareDatetime | None = Field(
         default=None, description="Future ISO timestamp with an offset for documents that require expiry.",

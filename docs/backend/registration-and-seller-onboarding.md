@@ -339,25 +339,24 @@ reviewer authorized for the application country can read these fields using
 `GET` on the same URL.
 
 For each document listed in the checklist, call
-`POST /api/v1/vendor/applications/{vendor_country_id}/documents`:
+`POST /api/v1/vendor/applications/{vendor_country_id}/documents` with the
+seller's bearer token and the application ID from Step 5.
 
-```json
-{
-  "document_type": "OWNER_ID",
-  "owner_id_kind": "PASSPORT",
-  "content_base64": "RGVtbyBkb2N1bWVudCBvbmx5",
-  "media_type": "text/plain"
-}
-```
+1. In Swagger, click **Try it out**. The request uses `multipart/form-data`.
+2. Under `file`, click **Choose File** and select one non-empty file, up to
+   10 MiB. Do not convert it to Base64.
+3. Set `document_type` to the checklist entry for that file. For example, for
+   a Nepal company owner's passport set `document_type` to `OWNER_ID` and
+   `owner_id_kind` to `PASSPORT`. Another supported kind is `CITIZENSHIP_ID`.
+4. Leave `owner_id_kind` unset for all other documents. Send `expires_at` only
+   when applicable or required by the checklist. `document_number` is optional
+   and masked if present; never enter a bank account number there.
+5. Click **Execute**. Repeat for each remaining document, such as
+   `REGISTRATION`, `TAX`, and `BANK` for a Nepal company.
 
-The sample is synthetic text. Replace `content_base64` with the raw Base64
-encoding of the actual file, without a `data:` prefix, and set its
-`media_type` (for example `application/pdf`). The maximum decoded file size is
-10 MiB. Send `owner_id_kind` only on `OWNER_ID`; the company checklist accepts
-`PASSPORT` or `CITIZENSHIP_ID`. Repeat with `REGISTRATION`, `TAX`, and `BANK` for
-the Nepal, Vietnam, and Cambodia company checklists. Put bank details in the
-private bank evidence; do not put a bank account number in `document_number`.
-`document_number` is optional and masked if present.
+Frontend clients can send the selected file and these fields as browser
+`FormData`. Let the browser set `Content-Type` and the multipart boundary.
+This endpoint accepts only multipart requests; JSON returns `415`.
 
 `201` returns `vendor_document_id`, `document_type`, `owner_id_kind`, and
 `verification_status: "PENDING"`. It does not return the file or storage key.
@@ -422,21 +421,12 @@ steps still apply.
 4. Upload `REGISTRATION` for the trade or e-commerce licence and `OWNER_ID`
    for the owner or authorized signatory. For `OWNER_ID`, send
    `owner_id_kind: "EMIRATES_ID"` or `"PASSPORT"`. Both uploads require a
-   future `expires_at` timestamp with a timezone. Use the actual expiry
-   date/time from the document; the following is an illustrative licence
-   upload:
+   future `expires_at` timestamp with a timezone. For example, in the
+   multipart form choose the licence PDF in `file`, set `document_type` to
+   `REGISTRATION`, and set `expires_at` to the document's expiry, such as
+   `2027-12-31T23:59:59+04:00`.
 
-   ```json
-   {
-     "document_type": "REGISTRATION",
-     "expires_at": "2027-12-31T23:59:59+04:00",
-     "content_base64": "RGVtbyBkb2N1bWVudCBvbmx5",
-     "media_type": "text/plain"
-   }
-   ```
-
-   Use the real file bytes and media type for an actual application. For a
-   company, also upload `BANK` proof in the company's legal name. If
+   For a company, also upload `BANK` proof in the company's legal name. If
    `vat_registered` is `true`, upload the FTA VAT certificate as `TAX`.
    If it is `false`, the API does not require the certificate.
 5. Submit with the checklist and terms versions from Step 1. This does

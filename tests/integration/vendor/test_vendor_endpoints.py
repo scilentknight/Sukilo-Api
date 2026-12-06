@@ -1,9 +1,9 @@
 """Test seller HTTP responses hide document storage keys."""
 
-import base64
 from datetime import UTC, datetime
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -58,16 +58,58 @@ def test_document_response_omits_storage_key() -> None:
     """Omit storage_key from the document creation response."""
     response = _client().post(
         f"/api/v1/vendor/applications/{uuid4()}/documents",
-        json={
-            "document_type": "REGISTRATION",
-            "document_number": "REG-SECRET",
-            "content_base64": base64.b64encode(b"certificate").decode(),
-            "media_type": "application/pdf",
-        },
+        data={"document_type": "REGISTRATION", "document_number": "REG-SECRET"},
+        files={"file": ("certificate.pdf", b"certificate", "application/pdf")},
     )
     assert response.status_code == 201
     assert "storage_key" not in response.json()
     assert "REG-SECRET" not in response.text
+
+
+def test_seller_document_upload_rejects_json() -> None:
+    """Direct callers to multipart instead of accepting legacy JSON."""
+    response = _client().post(
+        f"/api/v1/vendor/applications/{uuid4()}/documents",
+        json={"document_type": "REGISTRATION"},
+    )
+    assert response.status_code == 415
+    assert response.json()["detail"] == "Send the file as multipart/form-data."
+
+
+@pytest.mark.parametrize(
+    ("fields", "file", "invalid_field"), [
+        ({"document_type": "REGISTRATION"}, ("", b"", "application/pdf"), "file"),
+        ({"document_type": "REGISTRATION"}, ("test.pdf", b"", "application/pdf"), "file"),
+        ({"document_type": "unknown"}, ("test.pdf", b"evidence", "application/pdf"), "document_type"),
+        (
+            {"document_type": "REGISTRATION", "expires_at": "2027-01-01"},
+            ("test.pdf", b"evidence", "application/pdf"),
+            "expires_at",
+        ),
+    ],
+)
+def test_multipart_validation_identifies_the_field(
+    fields: dict[str, str], file: tuple[str, bytes, str], invalid_field: str,
+) -> None:
+    """Report the specific invalid field without reflecting private upload bytes."""
+    response = _client().post(
+        f"/api/v1/vendor/applications/{uuid4()}/documents",
+        data=fields, files={"file": file},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", invalid_field]
+    assert "evidence" not in response.text
+
+
+@pytest.mark.parametrize(("extra_bytes", "status_code"), [(0, 201), (1, 413)])
+def test_multipart_enforces_the_ten_mib_limit(extra_bytes: int, status_code: int) -> None:
+    """Apply the exact file limit without counting the multipart envelope."""
+    response = _client().post(
+        f"/api/v1/vendor/applications/{uuid4()}/documents",
+        data={"document_type": "REGISTRATION"},
+        files={"file": ("large.pdf", b"a" * (10 * 1024 * 1024 + extra_bytes), "application/pdf")},
+    )
+    assert response.status_code == status_code
 
 
 def test_guessed_document_route_returns_not_found() -> None:
