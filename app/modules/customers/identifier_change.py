@@ -151,7 +151,7 @@ class IdentifierChangeService:
             IdentifierChangeConflictError: If the candidate is already used.
         """
         self._require_recent_password(command.actor)
-        self._load_active_account(command.actor.user_id)
+        account = self._load_active_account(command.actor.user_id)
         country = self._resolve_country(command.country_code)
         if not self.countries.is_operation_enabled(
             country.country_id,
@@ -168,7 +168,7 @@ class IdentifierChangeService:
             command.new_phone,
             country.code,
         )
-        self._reject_duplicate(candidate)
+        self._reject_duplicate(candidate, account)
         return self.otp.request(
             user_id=command.actor.user_id,
             destination=candidate.value,
@@ -198,7 +198,7 @@ class IdentifierChangeService:
         candidate = _parse_candidate(command.new_email, command.new_phone, region)
         account = self._load_active_account(command.actor.user_id)
         self._consume_grant(command.actor, command.grant, candidate)
-        self._reject_duplicate(candidate)
+        self._reject_duplicate(candidate, account)
         previous = _replace_identifier(account, candidate, self.clock())
         self._flush_or_conflict()
         self.sessions.revoke_all(
@@ -234,11 +234,11 @@ class IdentifierChangeService:
         except (KeyError, ValueError) as error:
             raise IdentifierChangeValidationError("Market is unavailable.") from error
 
-    def _reject_duplicate(self, candidate: _Candidate) -> None:
+    def _reject_duplicate(self, candidate: _Candidate, account: UserAccount) -> None:
         existing = (
-            self.accounts.get_by_email(candidate.value)
+            self.accounts.get_by_email(candidate.value, portal=account.portal)
             if candidate.is_email
-            else self.accounts.get_by_phone(candidate.value)
+            else self.accounts.get_by_phone(candidate.value, portal=account.portal)
         )
         if existing is not None:
             raise IdentifierChangeConflictError(CONFLICT_MESSAGE)

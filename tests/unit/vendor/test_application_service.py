@@ -8,7 +8,7 @@ import pytest
 
 from app.core.auth_context import AuthContext
 from app.modules.identity.bootstrap import DevelopmentCountryReader
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.types import AccountStatus, AuthPortal
 from app.modules.vendor.applications import VendorApplicationService
 from app.modules.vendor.errors import VendorServiceError
 from app.modules.vendor.models import Vendor, VendorCountry, VendorDocument
@@ -38,7 +38,9 @@ class Accounts:
         del for_update
         if user_id != APPLICANT:
             return None
-        return type("Account", (), {"user_id": user_id, "status": self.status, "email": None})()
+        return type("Account", (), {
+            "user_id": user_id, "status": self.status, "portal": AuthPortal.VENDOR,
+        })()
 
     def get_by_email(self, email: str) -> None:
         """Return no account."""

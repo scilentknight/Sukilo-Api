@@ -1,4 +1,4 @@
-"""Define the canonical global user account model."""
+"""Define accounts scoped to the customer or seller portal."""
 
 from __future__ import annotations
 
@@ -20,29 +20,34 @@ from sqlalchemy.dialects.postgresql import CITEXT, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.types import AccountStatus, AuthPortal
 
 if TYPE_CHECKING:
     from app.modules.identity.models.auth_identity import AuthIdentity
 
 
 class UserAccount(Base):
-    """Store one global identity for a marketplace user."""
+    """Store an independent identity usable across countries in one portal."""
 
     __tablename__ = "user_account"
     __table_args__ = (
+        CheckConstraint(
+            "portal IN ('customer', 'vendor')", name="ck_user_account_portal",
+        ),
         CheckConstraint(
             "status IN ('PENDING', 'ACTIVE', 'SUSPENDED', 'CLOSED')",
             name="ck_user_account_status",
         ),
         Index(
             "uq_user_account_email_present",
+            "portal",
             "email",
             unique=True,
             postgresql_where=text("email IS NOT NULL"),
         ),
         Index(
             "uq_user_account_phone_present",
+            "portal",
             "phone_e164",
             unique=True,
             postgresql_where=text("phone_e164 IS NOT NULL"),
@@ -55,6 +60,13 @@ class UserAccount(Base):
         PG_UUID(as_uuid=True),
         primary_key=True,
         default=uuid4,
+    )
+    portal: Mapped[AuthPortal] = mapped_column(
+        Enum(
+            AuthPortal, native_enum=False, create_constraint=False, validate_strings=True,
+            values_callable=lambda members: [member.value for member in members], length=16,
+        ),
+        nullable=False, default=AuthPortal.CUSTOMER, server_default=AuthPortal.CUSTOMER.value,
     )
     email: Mapped[str | None] = mapped_column(CITEXT(), nullable=True)
     first_name: Mapped[str | None] = mapped_column(String(100), nullable=True)

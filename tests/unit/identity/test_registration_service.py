@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from app.modules.identity.models import UserAccount
 from app.modules.identity.passwords import PasswordHasher
 from app.modules.identity.service import RegistrationService
-from app.modules.identity.types import AccountStatus, OtpChannel, OtpPurpose
+from app.modules.identity.types import AccountStatus, AuthPortal, OtpChannel, OtpPurpose
 from app.ports.country import CountryReference
 
 
@@ -40,15 +40,20 @@ class AccountRepositoryFake:
         self.account = account
         self.flushed = False
 
-    def get_by_email(self, email: str, *, for_update: bool = False):
+    def get_by_email(
+        self, email: str, *, for_update: bool = False, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return the stored account when emails match."""
-        del for_update
+        del for_update, portal
         if self.account is None or self.account.email != email:
             return None
         return self.account
 
-    def get_by_phone(self, phone_e164: str):
+    def get_by_phone(
+        self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return the stored account when phone numbers match."""
+        del portal
         if self.account is None or self.account.phone_e164 != phone_e164:
             return None
         return self.account

@@ -1,8 +1,8 @@
 # Customer sign-up and sign-in with Google or Apple
 
 These are customer web flows. The first successful sign-in creates a Sukilo
-customer account; later sign-ins return the same account. Vendor routes and
-password registration remain unchanged.
+customer account; later sign-ins return the same account. A seller account
+using the same email is separate and is not linked or signed in by these flows.
 
 ## 1. Configure each provider
 

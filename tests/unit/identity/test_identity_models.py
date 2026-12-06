@@ -18,6 +18,7 @@ def test_user_account_uses_iam_schema_and_expected_columns() -> None:
     assert table.fullname == "iam.user_account"
     assert {column.name for column in table.columns} == {
         "user_id",
+        "portal",
         "email",
         "first_name",
         "last_name",
@@ -63,6 +64,14 @@ def test_user_account_declares_identifier_indexes_and_status_check() -> None:
         "ix_user_account_status",
     }.issubset(index_names)
     assert "ck_user_account_status" in check_names
+    assert "ck_user_account_portal" in check_names
+    identity_indexes = {
+        index.name: tuple(index.columns.keys()) for index in table.indexes if index.unique
+    }
+    assert identity_indexes == {
+        "uq_user_account_email_present": ("portal", "email"),
+        "uq_user_account_phone_present": ("portal", "phone_e164"),
+    }
 
 
 def test_identity_state_columns_convert_to_python_string_enums() -> None:

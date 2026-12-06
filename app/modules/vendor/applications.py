@@ -10,7 +10,7 @@ from uuid import UUID
 
 from app.core.auth_context import AuthContext
 from app.modules.access.vendor_grants import VendorAuthorizer
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.types import AccountStatus, AuthPortal
 from app.modules.vendor.errors import VendorServiceError
 from app.modules.vendor.models import Vendor, VendorCountry, VendorDocument
 from app.modules.vendor.onboarding_policy import (
@@ -94,7 +94,7 @@ class AccountReader(Protocol):
         """Return one account."""
         ...
 
-    def get_by_email(self, email: str) -> object:
+    def get_by_email(self, email: str, *, portal: AuthPortal = AuthPortal.CUSTOMER) -> object:
         """Return one account by normalized email."""
         ...
 
@@ -425,11 +425,14 @@ class VendorApplicationService:
         return vendor
 
     def _require_active(self, user_id: UUID) -> None:
-        """Require an active account before a seller mutation."""
+        """Require a registered seller before an application mutation."""
         account = self.accounts.get_by_id(user_id, for_update=True)
         status = getattr(account, "status", None)
-        if account is None or status != AccountStatus.ACTIVE:
-            raise VendorServiceError(403, "Account cannot apply as a seller.")
+        if status != AccountStatus.ACTIVE or getattr(account, "portal", None) != AuthPortal.VENDOR:
+            raise VendorServiceError(
+                403, "Register and sign in with a seller account to apply.",
+                code="VENDOR_ACCOUNT_REQUIRED",
+            )
 
     def _market(self, country_code: str) -> CountryReference:
         """Resolve a market and require seller onboarding."""

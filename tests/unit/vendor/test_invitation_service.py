@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.core.auth_context import AuthContext
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.types import AccountStatus, AuthPortal
 from app.modules.vendor.errors import VendorServiceError
 from app.modules.vendor.invitations import VendorInvitationService, _hash_token
 from app.modules.vendor.models import Vendor, VendorInvitation, VendorMember
@@ -22,11 +22,15 @@ COUNTRY_ID = UUID(int=6)
 class Account:
     """Represent one account lookup result."""
 
-    def __init__(self, user_id: UUID, email: str, status: AccountStatus = AccountStatus.ACTIVE) -> None:
+    def __init__(
+        self, user_id: UUID, email: str, status: AccountStatus = AccountStatus.ACTIVE,
+        *, portal: AuthPortal = AuthPortal.VENDOR,
+    ) -> None:
         """Initialize the account."""
         self.user_id = user_id
         self.email = email
         self.status = status
+        self.portal = portal
 
 
 class Accounts:
@@ -41,9 +45,11 @@ class Accounts:
         del for_update
         return next((row for row in self.accounts if row.user_id == user_id), None)
 
-    def get_by_email(self, email: str) -> Account | None:
+    def get_by_email(
+        self, email: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> Account | None:
         """Return one account by email."""
-        return next((row for row in self.accounts if row.email == email), None)
+        return next((row for row in self.accounts if row.email == email and row.portal == portal), None)
 
 
 class Repository:
@@ -209,6 +215,25 @@ def test_second_accept_of_the_same_token_fails() -> None:
     with pytest.raises(VendorServiceError) as captured:
         service.accept(actor, created.invitation_id, token=created.token)
     assert captured.value.status_code == 409
+
+
+def test_customer_cannot_accept_invitation_sent_to_matching_seller_email() -> None:
+    """Bind the invitation and staff grant only to the separate seller identity."""
+    repository = Repository()
+    email = "staff@example.com"
+    buyer = Account(uuid4(), email, portal=AuthPortal.CUSTOMER)
+    seller = Account(STAFF, email)
+    service, grants = _service(repository, Accounts(buyer, seller))
+    created = service.invite(_owner(), vendor_id=VENDOR_ID, country_id=COUNTRY_ID, email=email)
+    buyer_context = AuthContext(buyer.user_id, uuid4(), 1, ("password",), NOW, uuid4())
+    with pytest.raises(VendorServiceError) as captured:
+        service.accept(buyer_context, created.invitation_id, token=created.token)
+    assert captured.value.code == "VENDOR_ACCOUNT_REQUIRED"
+    assert repository.invitations[0].user_id == seller.user_id
+    assert repository.invitations[0].accepted_at is None
+    seller_context = AuthContext(seller.user_id, uuid4(), 1, ("password",), NOW, uuid4())
+    service.accept(seller_context, created.invitation_id, token=created.token)
+    assert grants.staff == [(STAFF, VENDOR_ID, COUNTRY_ID)]
 
 
 def test_unknown_email_uses_the_same_invitation_shape() -> None:

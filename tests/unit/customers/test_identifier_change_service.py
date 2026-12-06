@@ -26,6 +26,7 @@ from app.modules.identity.models import UserAccount
 from app.modules.identity.notifications import SecurityNotification
 from app.modules.identity.types import (
     AccountStatus,
+    AuthPortal,
     GrantPurpose,
     OtpChannel,
     OtpPurpose,
@@ -67,6 +68,7 @@ def _account(user_id: UUID = USER_ID, **overrides) -> UserAccount:
         "email": "old@example.com" if user_id == USER_ID else "other@example.com",
         "phone_e164": "+9779812345678" if user_id == USER_ID else "+9779800000000",
         "status": AccountStatus.ACTIVE,
+        "portal": AuthPortal.CUSTOMER,
         "auth_version": 1,
         "version": 1,
         "email_verified_at": NOW - timedelta(days=9),
@@ -92,14 +94,20 @@ class AccountsFake:
             self.locked.append(user_id)
         return self.rows.get(user_id)
 
-    def get_by_email(self, email: str, *, for_update: bool = False):
+    def get_by_email(
+        self, email: str, *, for_update: bool = False, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return an account by normalized email."""
         del for_update
-        return next((r for r in self.rows.values() if r.email == email), None)
+        return next((r for r in self.rows.values() if r.email == email and r.portal == portal), None)
 
-    def get_by_phone(self, phone_e164: str):
+    def get_by_phone(
+        self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return an account by normalized phone."""
-        return next((r for r in self.rows.values() if r.phone_e164 == phone_e164), None)
+        return next((
+            r for r in self.rows.values() if r.phone_e164 == phone_e164 and r.portal == portal
+        ), None)
 
     def flush(self) -> None:
         """Record a flush or raise the configured database error."""

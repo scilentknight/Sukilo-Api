@@ -195,7 +195,7 @@ def register_vendor(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> ChallengeAcceptedResponse:
-    """Start seller signup. Verify via `/vendor/otp/verify` before applying to sell. Existing users can log in directly."""
+    """Create a separate seller account, even if the same email is used by a customer."""
     return _register_account(payload, db, application, AuthPortal.VENDOR)
 
 
@@ -463,7 +463,13 @@ def _social_error(error: Exception) -> HTTPException:
     return HTTPException(status_code=401, detail="Sign-in could not be verified. Start a new sign-in attempt.")
 
 
-@vendor_auth_router.post("/login", response_model=AccessTokenResponse, responses=_LOGIN_RESPONSES)
+@vendor_auth_router.post(
+    "/login", response_model=AccessTokenResponse,
+    responses={
+        **_LOGIN_RESPONSES,
+        401: {"description": "Use your seller account credentials. Reset the seller password if needed."},
+    },
+)
 def login_vendor(
     payload: LoginRequest,
     request: Request,
@@ -471,7 +477,7 @@ def login_vendor(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> AccessTokenResponse:
-    """Sign in to the vendor portal. Existing Sukilo credentials work; seller permissions still require approval."""
+    """Sign in with the seller account's credentials. Customer credentials are not accepted."""
     return _login(payload, request, response, db, application, AuthPortal.VENDOR)
 
 
@@ -493,6 +499,7 @@ def _login(
                 "user-agent",
                 user_agent,
             ),
+            portal=portal,
         )
         db.commit()
         csrf_token = _set_session_cookies(response, pair, portal)
@@ -538,7 +545,7 @@ def forgot_vendor_password(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> ChallengeAcceptedResponse:
-    """Request a vendor recovery code. Copy `challenge_id` into `/vendor/otp/verify` with purpose `RESET`."""
+    """Request a seller-only reset code. Verify it via `/vendor/otp/verify` with purpose `RESET`."""
     return _request_recovery(
         str(payload.email), payload.country_code, payload.locale_code,
         db, application, AuthPortal.VENDOR,
@@ -687,7 +694,7 @@ def _refresh(
     if refresh_token is None:
         raise _auth_error()
     try:
-        pair = application.sessions.rotate(refresh_token)
+        pair = application.sessions.rotate(refresh_token, portal=portal)
         db.commit()
         csrf_token = _set_session_cookies(response, pair, portal)
         return AccessTokenResponse(
@@ -745,7 +752,7 @@ def _logout(
 ) -> MessageResponse:
     _require_cookie_csrf(request, csrf_cookie, csrf_header)
     if refresh_token is not None:
-        application.sessions.revoke_by_refresh_token(refresh_token)
+        application.sessions.revoke_by_refresh_token(refresh_token, portal=portal)
     db.commit()
     _clear_session_cookies(response, portal)
     return MessageResponse(message="Signed out.")
@@ -797,15 +804,14 @@ def revoke_all_sessions(
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> MessageResponse:
     """Revoke all owned sessions and invalidate prior access tokens."""
-    application.sessions.revoke_all(
+    portal = application.sessions.revoke_all(
         context.user_id,
         current_session_id=context.session_id,
         keep_current=payload.keep_current,
     )
     db.commit()
     if not payload.keep_current:
-        _clear_session_cookies(response, AuthPortal.CUSTOMER)
-        _clear_session_cookies(response, AuthPortal.VENDOR)
+        _clear_session_cookies(response, portal)
     return MessageResponse(message="Sessions revoked.")
 
 

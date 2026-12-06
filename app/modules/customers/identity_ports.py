@@ -7,6 +7,7 @@ from app.core.auth_context import AuthContext
 from app.modules.customers.service import PreferenceView
 from app.modules.identity.models import AuthGrant, UserAccount, UserSession
 from app.modules.identity.types import (
+    AuthPortal,
     GrantPurpose,
     OtpChannel,
     OtpPurpose,
@@ -50,11 +51,14 @@ class IdentifierAccountPort(ProfileAccountPort, Protocol):
         email: str,
         *,
         for_update: bool = False,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UserAccount | None:
         """Return an account by normalized email."""
         ...
 
-    def get_by_phone(self, phone_e164: str) -> UserAccount | None:
+    def get_by_phone(
+        self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return an account by normalized phone."""
         ...
 

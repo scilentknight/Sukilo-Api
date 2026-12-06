@@ -72,8 +72,9 @@ a store, or a staff membership.
 
 ### 3.2 What a vendor is
 
-A vendor is an organization. The applicant's account remains the same account.
-The owner badge is attached only after country operations approves that
+A vendor is an organization. Applicants and invited staff use seller accounts
+separate from any customer accounts they hold. The owner badge is attached
+only after country operations approves that
 organization for one country. The badge scope is `VENDOR`, `scope_id` equals
 `vendor_id`, and `country_id` is that market.
 

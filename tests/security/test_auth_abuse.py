@@ -17,7 +17,7 @@ from app.modules.identity.service import (
     AuthenticationService,
     RegistrationService,
 )
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.types import AccountStatus, AuthPortal
 from app.ports.country import CountryReference
 
 
@@ -28,16 +28,18 @@ class AccountRepositoryFake:
         """Store optional account state."""
         self.account = account
 
-    def get_by_email(self, email: str, *, for_update: bool = False):
+    def get_by_email(
+        self, email: str, *, for_update: bool = False, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return the stored account when emails match."""
-        del for_update
+        del for_update, portal
         if self.account is None or self.account.email != email:
             return None
         return self.account
 
-    def get_by_phone(self, phone_e164: str):
+    def get_by_phone(self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER) -> None:
         """Return no phone-backed account."""
-        del phone_e164
+        del phone_e164, portal
         return None
 
     def flush(self) -> None:

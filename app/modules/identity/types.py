@@ -42,7 +42,7 @@ class OtpPurpose(StrEnum):
 
 
 class AuthPortal(StrEnum):
-    """Distinguish customer and vendor credential workflows for one account."""
+    """Distinguish independent customer and vendor identities and workflows."""
 
     CUSTOMER = "customer"
     VENDOR = "vendor"

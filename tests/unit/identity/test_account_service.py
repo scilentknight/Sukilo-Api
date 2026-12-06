@@ -9,6 +9,8 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects import postgresql
 
+from app.modules.identity.types import AuthPortal
+
 
 def _load_identity_module(name: str) -> ModuleType:
     """Load an identity module after asserting that it exists."""
@@ -48,8 +50,11 @@ class FakeAccountRepository:
         self,
         email: str | None,
         phone_e164: str | None,
+        *,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> bool:
         """Return the configured duplicate result."""
+        del email, phone_e164, portal
         return self.duplicate
 
     def add(self, account: Any) -> None:

@@ -13,6 +13,9 @@ from app.modules.customers.profile import mask_email
 from app.modules.identity.social_tokens import SocialTokenVerifier
 from tests.integration.vendor.test_market_registration import (
     Clock,
+    _login,
+    _register,
+    _verify,
     client_and_clock,
     market_database,
 )
@@ -110,6 +113,25 @@ def test_social_login_does_not_link_an_existing_email(
     response = client.post(f"{_API}/google/login", json=_payload("google", key, challenge, uuid4().hex, email))
     assert response.status_code == 409, response.text
     assert "access_token" not in response.json()
+
+
+def test_social_signup_does_not_use_matching_seller_account(
+    social_client: tuple[TestClient, Clock, rsa.RSAPrivateKey],
+) -> None:
+    """Create a customer even when that email belongs to a verified seller."""
+    client, _, key = social_client
+    subject = uuid4().hex
+    email = f"seller-{subject}@gmail.com"
+    signup = _register(client, email, vendor=True)
+    assert _verify(client, signup, "REGISTER", vendor=True).status_code == 200
+    seller = client.get("/api/v1/me", headers=_login(client, email, vendor=True)).json()
+    challenge = _challenge(client, "google")
+    response = client.post(f"{_API}/google/login", json=_payload("google", key, challenge, subject, email))
+    assert response.status_code == 200, response.text
+    assert response.json()["is_new_account"] is True
+    headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+    buyer = client.get("/api/v1/me", headers=headers).json()
+    assert buyer["user_id"] != seller["user_id"]
 
 
 @pytest.mark.parametrize("override", [

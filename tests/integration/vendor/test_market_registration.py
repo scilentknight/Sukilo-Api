@@ -21,6 +21,7 @@ from app.modules.access.bootstrap import configure_access
 from app.modules.customers.bootstrap import configure_customers
 from app.modules.identity.bootstrap import build_identity_application_factory
 from app.modules.identity.mail import DevelopmentOutboxSender
+from app.modules.identity.passwords import PasswordHasher
 from app.modules.market.repository import DatabaseCountryReader
 from tests.integration.vendor.test_vendor_repository import (
     _alembic,
@@ -31,6 +32,49 @@ from tests.password_fixtures import make_test_password
 
 API = "/api/v1"
 PASSWORD = make_test_password()
+LEGACY_OWNER_ID = uuid4()
+LEGACY_STAFF_ID = uuid4()
+LEGACY_VENDOR_ID = uuid4()
+LEGACY_APPLICATION_ID = uuid4()
+
+
+def _seed_legacy_seller(engine: Engine) -> None:
+    password_hash = PasswordHasher().hash_password(PASSWORD)
+    with engine.begin() as connection:
+        accounts = (
+            (LEGACY_OWNER_ID, "legacy-owner@example.com"),
+            (LEGACY_STAFF_ID, "legacy-staff@example.com"),
+        )
+        connection.execute(text("""
+            INSERT INTO iam.user_account (user_id, email, password_hash, email_verified_at, status)
+            VALUES (:user_id, :email, :password_hash, now(), 'ACTIVE')
+        """), [{"user_id": user_id, "email": email, "password_hash": password_hash}
+               for user_id, email in accounts])
+        country_id = connection.scalar(text("SELECT country_id FROM market.country WHERE code = 'NP'"))
+        parameters = {
+            "vendor_id": LEGACY_VENDOR_ID, "owner": LEGACY_OWNER_ID, "staff": LEGACY_STAFF_ID,
+            "country_id": country_id, "application_id": LEGACY_APPLICATION_ID,
+        }
+        connection.execute(text("""
+            INSERT INTO vendor.vendor (
+                vendor_id, legal_name, display_name, vendor_type, registration_country_id, created_by_user_id
+            ) VALUES (:vendor_id, 'Legacy Seller', 'Legacy Seller', 'COMPANY', :country_id, :owner)
+        """), parameters)
+        connection.execute(text("""
+            INSERT INTO vendor.vendor_country (vendor_country_id, vendor_id, country_id)
+            VALUES (:application_id, :vendor_id, :country_id)
+        """), parameters)
+        connection.execute(text("""
+            INSERT INTO vendor.vendor_member (vendor_member_id, vendor_id, user_id, status, accepted_at)
+            VALUES (gen_random_uuid(), :vendor_id, :staff, 'ACTIVE', now())
+        """), parameters)
+        connection.execute(text("""
+            INSERT INTO iam.user_role_assignment (
+                assignment_id, user_id, role_id, scope_type, scope_id, country_id, vendor_id, created_by
+            )
+            SELECT gen_random_uuid(), :staff, role_id, 'VENDOR', :vendor_id, :country_id, :vendor_id, :owner
+            FROM iam.role WHERE code = 'VENDOR_STAFF'
+        """), parameters)
 
 
 class Clock:
@@ -62,15 +106,17 @@ def market_database() -> Iterator[Engine]:
             connection.execute(text("""
                 INSERT INTO iam.user_account (user_id, email) VALUES (:id, 'legacy@example.com')
             """), {"id": uuid4()})
-        _alembic(database_url, "upgrade", "head")
-        yield engine
+        _alembic(database_url, "upgrade", "20261206_0046")
         _alembic(database_url, "downgrade", "20261028_0041")
         with engine.connect() as connection:
             assert connection.scalar(text("SELECT to_regnamespace('market')")) is None
             assert connection.scalar(text("""
                 SELECT count(*) FROM iam.user_account WHERE email = 'legacy@example.com'
             """)) == 1
+        _alembic(database_url, "upgrade", "20261206_0046")
+        _seed_legacy_seller(engine)
         _alembic(database_url, "upgrade", "head")
+        yield engine
     finally:
         engine.dispose()
         _drop_database(database_url)
@@ -107,11 +153,13 @@ def client_and_clock(
         yield client, clock
 
 
-def _register(client: TestClient, email: str, *, vendor: bool) -> dict[str, str]:
+def _register(
+    client: TestClient, email: str, *, vendor: bool, password: str = PASSWORD,
+) -> dict[str, str]:
     path = "/vendor/register" if vendor else "/auth/register"
     response = client.post(API + path, json={
         "first_name": " Aayush ", "last_name": "Sharma", "email": email,
-        "password": PASSWORD, "password_confirmation": PASSWORD,
+        "password": password, "password_confirmation": password,
         "country_code": "NP", "locale_code": "en-NP",
     })
     assert response.status_code == 202, response.text
@@ -128,8 +176,11 @@ def _verify(
     })
 
 
-def _login(client: TestClient, email: str, password: str = PASSWORD) -> dict[str, str]:
-    response = client.post(API + "/auth/login", json={
+def _login(
+    client: TestClient, email: str, password: str = PASSWORD, *, vendor: bool = False,
+) -> dict[str, str]:
+    path = "/vendor/login" if vendor else "/auth/login"
+    response = client.post(API + path, json={
         "identifier": email, "password": password, "country_code": "NP",
     })
     assert response.status_code == 200, response.text
@@ -215,29 +266,43 @@ def test_registration_does_not_echo_passwords_on_invalid_input(
     assert PASSWORD not in response.text and wrong_confirmation not in response.text
 
 
-def test_seller_accounts_share_customer_sign_in_and_password_reset(
+def test_seller_and_customer_credentials_are_independent(
     client_and_clock: tuple[TestClient, Clock],
 ) -> None:
-    """Activate a seller signup, read the profile name, and consume a reset grant."""
+    """Keep passwords and account IDs distinct even when emails match."""
     client, _ = client_and_clock
     email = "shared@example.com"
-    challenge = _register(client, email, vendor=True)
+    customer_challenge = _register(client, email, vendor=False)
+    assert _verify(client, customer_challenge, "REGISTER").status_code == 200
+    buyer_headers = _login(client, email)
+    buyer_profile = client.get(API + "/me", headers=buyer_headers).json()
+    buyer_login = {"identifier": email, "password": PASSWORD, "country_code": "NP"}
+    assert client.post(API + "/vendor/login", json=buyer_login).status_code == 401
+    assert client.post(API + "/vendor/applications", headers=buyer_headers, json={
+        "country_code": "NP", "legal_name": "Example Pvt Ltd",
+        "display_name": "Example", "vendor_type": "COMPANY",
+    }).status_code == 403
+    forgot = {"email": email, "country_code": "NP", "locale_code": "en"}
+    assert "dev_code" not in client.post(API + "/vendor/password/forgot", json=forgot).json()
+    seller_password = make_test_password()
+    challenge = _register(client, email, vendor=True, password=seller_password)
     assert _verify(client, challenge, "REGISTER").status_code == 400
     assert _verify(client, challenge, "RESET", vendor=True).status_code == 400
     verified = _verify(client, challenge, "REGISTER", vendor=True)
     assert verified.json() == {"verified": True, "grant": None}
-    profile = client.get(API + "/me", headers=_login(client, email))
+    seller_headers = _login(client, email, seller_password, vendor=True)
+    profile = client.get(API + "/me", headers=seller_headers)
     assert profile.status_code == 200, profile.text
     assert profile.json()["full_name"] == "Aayush Sharma"
+    assert profile.json()["user_id"] != buyer_profile["user_id"]
+    assert client.post(API + "/auth/login", json=buyer_login | {"password": seller_password}).status_code == 401
     seller_login = client.post(API + "/vendor/login", json={
-        "identifier": email, "password": PASSWORD, "country_code": "NP",
+        "identifier": email, "password": seller_password, "country_code": "NP",
     })
     assert seller_login.status_code == 200
     assert f"{settings.AUTH_COOKIE_NAME}_vendor=" in seller_login.headers["set-cookie"]
     assert "Path=/api/v1/vendor" in seller_login.headers["set-cookie"]
-    recovery = client.post(API + "/vendor/password/forgot", json={
-        "email": email, "country_code": "NP", "locale_code": "en",
-    })
+    recovery = client.post(API + "/vendor/password/forgot", json=forgot)
     assert recovery.status_code == 202
     assert _verify(client, recovery.json(), "RESET").status_code == 400
     grant = _verify(client, recovery.json(), "RESET", vendor=True).json()["grant"]
@@ -246,7 +311,9 @@ def test_seller_accounts_share_customer_sign_in_and_password_reset(
     assert client.post(API + "/auth/password/reset", json=reset_payload).status_code == 400
     assert client.post(API + "/vendor/password/reset", json=reset_payload).status_code == 200
     assert client.post(API + "/vendor/password/reset", json=reset_payload).status_code == 400
-    assert _login(client, email, new_password)
+    assert client.get(API + "/me", headers=buyer_headers).status_code == 200
+    assert _login(client, email)
+    assert _login(client, email, new_password, vendor=True)
 
 
 def test_browser_sessions_refresh_and_log_out_independently(
@@ -256,6 +323,9 @@ def test_browser_sessions_refresh_and_log_out_independently(
     client, _ = client_and_clock
     email = "two-portals@example.com"
     assert _verify(client, _register(client, email, vendor=False), "REGISTER").status_code == 200
+    assert _verify(
+        client, _register(client, email, vendor=True), "REGISTER", vendor=True,
+    ).status_code == 200
     payload = {"identifier": email, "password": PASSWORD, "country_code": "NP"}
     customer = client.post(API + "/auth/login", json=payload).json()
     vendor = client.post(API + "/vendor/login", json=payload).json()
@@ -270,6 +340,44 @@ def test_browser_sessions_refresh_and_log_out_independently(
     assert still_customer.status_code == 200, still_customer.text
 
 
+def test_legacy_seller_retains_application_and_staff_after_password_setup(
+    client_and_clock: tuple[TestClient, Clock], market_database: Engine,
+) -> None:
+    """Keep legacy seller ownership and staff grants without sharing credentials."""
+    client, _ = client_and_clock
+    email = "legacy-owner@example.com"
+    buyer = client.get(API + "/me", headers=_login(client, email)).json()
+    assert buyer["user_id"] == str(LEGACY_OWNER_ID)
+    assert client.post(API + "/vendor/login", json={
+        "identifier": email, "password": PASSWORD, "country_code": "NP",
+    }).status_code == 401
+    recovery = client.post(API + "/vendor/password/forgot", json={
+        "email": email, "country_code": "NP", "locale_code": "en-NP",
+    })
+    assert recovery.status_code == 202
+    grant = _verify(client, recovery.json(), "RESET", vendor=True).json()["grant"]
+    new_password = make_test_password()
+    assert client.post(API + "/vendor/password/reset", json={
+        "grant": grant, "new_password": new_password, "locale_code": "en-NP",
+    }).status_code == 200
+    seller_headers = _login(client, email, new_password, vendor=True)
+    seller = client.get(API + "/me", headers=seller_headers).json()
+    assert seller["user_id"] != buyer["user_id"]
+    assert client.get(
+        f"{API}/vendor/applications/{LEGACY_APPLICATION_ID}", headers=seller_headers,
+    ).status_code == 200
+    with market_database.connect() as connection:
+        membership = connection.execute(text("""
+            SELECT member.user_id, account.portal, assignment.user_id, assignment.created_by
+            FROM vendor.vendor_member AS member
+            JOIN iam.user_account AS account ON account.user_id = member.user_id
+            JOIN iam.user_role_assignment AS assignment USING (vendor_id)
+            WHERE member.vendor_id = :vendor_id
+        """), {"vendor_id": LEGACY_VENDOR_ID}).one()
+    assert membership[0] != LEGACY_STAFF_ID
+    assert membership[1:] == ("vendor", membership[0], LEGACY_OWNER_ID)
+
+
 def test_company_application_enforces_private_country_policy(
     client_and_clock: tuple[TestClient, Clock], market_database: Engine,
 ) -> None:
@@ -279,7 +387,7 @@ def test_company_application_enforces_private_country_policy(
     assert _verify(
         client, _register(client, seller, vendor=True), "REGISTER", vendor=True,
     ).status_code == 200
-    headers = _login(client, seller)
+    headers = _login(client, seller, vendor=True)
     draft = client.post(API + "/vendor/applications", headers=headers, json={
         "country_code": "NP", "legal_name": "Demo Trading", "display_name": "Demo",
         "vendor_type": "COMPANY",
@@ -341,7 +449,7 @@ def test_uae_seller_submission_checks_licence_and_conditional_vat(
     assert _verify(
         client, _register(client, email, vendor=True), "REGISTER", vendor=True,
     ).status_code == 200
-    headers = _login(client, email)
+    headers = _login(client, email, vendor=True)
     draft = client.post(API + "/vendor/applications", headers=headers, json={
         "country_code": "AE", "legal_name": "  UAE Demo Trading  ", "display_name": "Demo",
         "vendor_type": "COMPANY",

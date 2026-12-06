@@ -40,9 +40,10 @@ class AuthenticationFake:
 class SessionsFake:
     """Return deterministic rotated credentials."""
 
-    def rotate(self, refresh_token: str) -> TokenPair:
+    def rotate(self, refresh_token: str, *, portal: AuthPortal | None = None) -> TokenPair:
         """Rotate the expected test refresh token."""
         assert refresh_token == "refresh-one"
+        assert portal == AuthPortal.CUSTOMER
         return TokenPair("access-two", "refresh-two", UUID(int=2))
 
 

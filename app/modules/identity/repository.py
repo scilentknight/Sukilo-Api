@@ -14,7 +14,7 @@ from app.modules.identity.models import (
     UserSession,
 )
 from app.modules.identity.models.social_challenge import SocialChallenge
-from app.modules.identity.types import AuthProvider, GrantPurpose, OtpPurpose
+from app.modules.identity.types import AuthPortal, AuthProvider, GrantPurpose, OtpPurpose
 
 
 class AccountRepository:
@@ -53,31 +53,37 @@ class AccountRepository:
         email: str,
         *,
         for_update: bool = False,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UserAccount | None:
         """Return an account by normalized email.
 
         Args:
             email: Normalized email address.
+            for_update: Whether to lock the selected row.
+            portal: Identity namespace to search.
 
         Returns:
             Matching account, or `None`.
         """
-        statement = select(UserAccount).where(UserAccount.email == email)
+        statement = select(UserAccount).where(UserAccount.email == email, UserAccount.portal == portal)
         if for_update:
             statement = statement.with_for_update()
         return self.db.scalar(statement)
 
-    def get_by_phone(self, phone_e164: str) -> UserAccount | None:
+    def get_by_phone(
+        self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return an account by normalized phone number.
 
         Args:
             phone_e164: Phone number in E.164 format.
+            portal: Identity namespace to search.
 
         Returns:
             Matching account, or `None`.
         """
         statement = select(UserAccount).where(
-            UserAccount.phone_e164 == phone_e164,
+            UserAccount.phone_e164 == phone_e164, UserAccount.portal == portal,
         )
         return self.db.scalar(statement)
 
@@ -112,12 +118,15 @@ class AccountRepository:
         self,
         email: str | None,
         phone_e164: str | None,
+        *,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> bool:
         """Return whether any supplied identifier is already registered.
 
         Args:
             email: Optional normalized email.
             phone_e164: Optional normalized phone.
+            portal: Identity namespace to search.
 
         Returns:
             `True` when a matching account exists.
@@ -129,7 +138,7 @@ class AccountRepository:
             clauses.append(UserAccount.phone_e164 == phone_e164)
         if not clauses:
             return False
-        statement = select(UserAccount.user_id).where(or_(*clauses)).limit(1)
+        statement = select(UserAccount.user_id).where(UserAccount.portal == portal, or_(*clauses)).limit(1)
         return self.db.scalar(statement) is not None
 
     def delete_identities_by_user(self, user_id: UUID) -> None:

@@ -43,10 +43,12 @@ Excluded:
 1. Use one PostgreSQL database per environment.
 2. Store all entities in this design in the `iam` PostgreSQL schema.
 3. Split Python ownership into `identity`, `access`, and `customers` packages.
-4. Keep `iam.user_account` as the canonical human account. Do not create a
-   duplicate customer master.
-5. Treat “customer” as a user acting on their own account. Future vendor staff,
-   administrators, and business buyers reuse the same account identity.
+4. Keep `iam.user_account` as the identity registry. Scope customer and seller
+   accounts to their own portal; they may use the same contact information,
+   but do not share credentials or account IDs.
+5. Treat “customer” as a user acting on their own account. Vendor owners and
+   vendor staff authenticate with seller accounts. Internal staff permissions
+   remain governed by their role assignments.
 6. Treat FastAPI authorization as the primary control. Add selective RLS only as
    defense in depth.
 7. Resolve country context on the server. Never authorize from an unverified
@@ -60,7 +62,7 @@ Excluded:
 
 ### 3.1 Global account and country mobility
 
-`iam.user_account` is global and has no owning `country_id`. The country used
+`iam.user_account` is global within its portal and has no owning `country_id`. The country used
 during registration is the initial market context, not the permanent home of
 the account.
 

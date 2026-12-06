@@ -49,7 +49,13 @@ _JSON_ERRORS = {
     ("PUT", "/api/v1/me/preferences"): {"409": "Preferences changed. Reload the current version before retrying."},
     ("PATCH", "/api/v1/me/addresses/{address_id}"): {"409": "Reload the current address version before retrying."},
     ("DELETE", "/api/v1/me/addresses/{address_id}"): {"409": "Reload the current address version before retrying."},
-    ("POST", "/api/v1/vendor/applications"): {"409": "A vendor application already exists for the selected market."},
+    ("POST", "/api/v1/vendor/applications"): {
+        "403": "Use a seller account, not a customer account, and select a market that accepts applications.",
+        "409": "A vendor application already exists for the selected market.",
+    },
+    ("POST", "/api/v1/vendor/staff/invitations/{invitation_id}/accept"): {
+        "403": "Sign in with the seller account that received the invitation.",
+    },
     ("PATCH", "/api/v1/vendor/applications/{vendor_country_id}"): {"409": "Check the application status and version."},
     ("PUT", "/api/v1/vendor/applications/{vendor_country_id}/business-details"): {
         "409": "The application is not editable or the submitted version is stale.",

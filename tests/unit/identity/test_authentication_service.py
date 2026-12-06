@@ -13,8 +13,9 @@ from app.modules.identity.rate_limits import (
     RateLimitExceeded,
     RateLimitPolicy,
 )
-from app.modules.identity.service import AuthenticationService
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.service import AccountValidationError, AuthenticationService
+from app.modules.identity.types import AccountStatus, AuthPortal
+from tests.password_fixtures import make_test_password
 
 
 class AccountRepositoryFake:
@@ -24,16 +25,18 @@ class AccountRepositoryFake:
         """Store the optional account."""
         self.account = account
 
-    def get_by_email(self, email: str, *, for_update: bool = False):
+    def get_by_email(
+        self, email: str, *, for_update: bool = False, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return the account when emails match."""
-        del for_update
+        del for_update, portal
         if self.account is None or self.account.email != email:
             return None
         return self.account
 
-    def get_by_phone(self, phone_e164: str):
+    def get_by_phone(self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER) -> None:
         """Return no phone-backed account."""
-        del phone_e164
+        del phone_e164, portal
         return None
 
     def flush(self) -> None:
@@ -85,3 +88,25 @@ def test_login_rate_limit_blocks_credential_stuffing() -> None:
             user_agent_hash=None,
         )
     assert error.value.retry_after_seconds == 900
+
+
+def test_seller_must_set_a_password_before_signing_in() -> None:
+    """Keep the timing-only hash from functioning as a migrated seller credential."""
+    passwords = PasswordHasher()
+    password = make_test_password()
+    account = UserAccount(
+        user_id=UUID(int=1), email="seller@example.com",
+        status=AccountStatus.ACTIVE, portal=AuthPortal.VENDOR,
+    )
+    service = AuthenticationService(
+        account_repository=AccountRepositoryFake(account),
+        passwords=passwords, sessions=SessionServiceFake(),
+        clock=lambda: datetime(2026, 12, 7, tzinfo=UTC),
+        dummy_password_hash=passwords.hash_password(password),
+    )
+    with pytest.raises(AccountValidationError) as error:
+        service.login(
+            identifier="seller@example.com", password=password, portal=AuthPortal.VENDOR,
+            device_id=None, device_name=None, ip_hash=None, user_agent_hash=None,
+        )
+    assert error.value.code == "AUTH_INVALID_CREDENTIALS"

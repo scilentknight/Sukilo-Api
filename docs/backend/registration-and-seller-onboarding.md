@@ -1,8 +1,10 @@
 # Customer and seller registration API
 
-The customer and seller portals use one Sukilo account. Seller registration
-creates a pending account; email verification activates it. Applying to sell
-is a separate step, and an application applies to one marketplace country.
+Customer and seller accounts are independent. The same email or phone can be
+used in both portals, but each account has its own ID, credentials, verification,
+and sessions. A customer must still register in the Seller Portal. Seller email
+verification activates the seller login; applying to sell in each marketplace
+country is a separate step.
 Use `/api/v1/auth/...` for customer authentication and `/api/v1/vendor/...`
 for vendor authentication. Use the same portal all the way through an OTP
 or reset flow; a code or reset grant issued for one portal will not work in
@@ -11,8 +13,9 @@ the other.
 For customer signup and login with Google or Apple, see the
 [customer social sign-in guide](customer-social-login.md).
 
-Run `uv run alembic upgrade head` before starting the API against your local or
-staging database. If local `REDIS_URL` points to `localhost:6379`, start Redis
+Run `uv run alembic upgrade head` before starting the API. See
+[Existing sellers](#existing-sellers-and-staff) for the account-split rollout.
+If local `REDIS_URL` points to `localhost:6379`, start Redis
 or leave `REDIS_URL` empty for the single-process development limiter. A
 configured Redis instance that cannot be reached makes authentication return
 `503`; it does not bypass limits. Production requires Redis.
@@ -53,8 +56,10 @@ language/context for the request; `en-NP` and `en` are enabled for Nepal.
 
 - Customer: `POST /api/v1/auth/register`.
 - New seller: `POST /api/v1/vendor/register`, from the
-  `/vendor/vendor-registration` screen. The JSON is identical. If the person
-  already has a Sukilo account, skip this step and sign in.
+  `/vendor/vendor-registration` screen. The JSON fields are identical, but
+  this creates a separate account. Use this endpoint even if the person
+  already has a customer account. Existing migrated sellers use password recovery
+  instead of registering again.
 
 ```json
 {
@@ -123,9 +128,10 @@ registration codes, the next attempt or resend returns `429` with
 
 Now call `POST /api/v1/auth/login` for the customer portal or
 `POST /api/v1/vendor/login` for the vendor portal (`/vendor/login` on the app).
-An existing customer account can sign into the vendor portal before applying
-to sell. The two logins use different refresh cookies, so one does not replace
-the other in the browser.
+Use the credentials chosen in the matching portal. For example, if
+`buyer@example.com` is registered in both portals, the seller login checks
+only the seller password. The two logins use different refresh cookies, so
+one does not replace the other in the browser.
 
 ```json
 {
@@ -150,7 +156,8 @@ Success is `200`:
 ```
 
 In Swagger, click **Authorize** and paste only the `access_token`; Swagger
-adds the `Bearer` prefix. In another API client, send
+adds the `Bearer` prefix. For seller actions, authorize with the token from
+`/api/v1/vendor/login`. In another API client, send
 `Authorization: Bearer <access_token>`. Public signup, verification, login,
 and password-recovery calls don't need authorization. Call `GET /api/v1/me`
 to confirm `first_name`, `last_name`, and
@@ -175,8 +182,8 @@ This flow is optional if sign-in worked. From the customer portal, call
 ```
 
 The response is `202` with the same shape as Step 2 and a **different**
-challenge. Unknown emails still receive a generic `202`; there is no code to
-verify. The current recovery channel is email. To request another recovery
+challenge. If the email is not registered in the selected portal, the response
+is still `202`, but there is no code to verify. To request another recovery
 code, repeat this call, subject to rate limits.
 
 For customers, call `POST /api/v1/auth/otp/verify`. From
@@ -209,8 +216,24 @@ For customers, use `POST /api/v1/auth/password/reset`. From
 
 Expect `200` with `{"message": "Password was reset."}`. The grant is single-use,
 the new password follows the signup password rules, and existing sessions are
-revoked across both portals because the password belongs to the same account.
+revoked only for the account whose password changed.
 Sign in again to continue with the new password.
+
+### Existing sellers and staff
+
+The migration preserves seller applications, vendor IDs, and staff memberships.
+It moves seller access to a separate account without copying the customer
+password. Affected users keep their customer password but must sign in again.
+On the Seller Portal, use **Forgot password** with the existing verified seller
+email and complete the steps above to set a seller password. Do not register a
+replacement seller account or recreate applications.
+
+Stop the old API before applying migration `20261207_0047`, and start the
+updated API afterward. The old API cannot safely look up the same email in
+two accounts. Before rollout, resolve any active legacy seller account missing
+a verified recovery email; the migration stops if it finds one. If accounts
+share an email or phone across portals, downgrading requires reconciling those
+accounts first.
 
 ### Reading request fields and errors in Swagger
 
@@ -229,6 +252,9 @@ On an expired or mismatched challenge (`400`), recheck the portal and
 purpose or request a new code. On `429`, wait the seconds in `Retry-After`.
 
 ## 5. Fetch the seller checklist and create a draft
+
+Creating a draft requires a verified seller account. A customer token returns
+`403` with code `VENDOR_ACCOUNT_REQUIRED`.
 
 Call the public endpoint
 `GET /api/v1/vendor/onboarding/requirements/NP?vendor_type=COMPANY`.

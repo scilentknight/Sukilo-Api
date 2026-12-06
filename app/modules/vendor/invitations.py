@@ -11,7 +11,7 @@ from uuid import UUID
 from app.core.auth_context import AuthContext
 from app.core.identifiers import IdentifierValidationError, normalize_email
 from app.modules.access.vendor_grants import VendorAuthorizer, VendorRoleGranter
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.types import AccountStatus, AuthPortal
 from app.modules.vendor.applications import AccountReader
 from app.modules.vendor.errors import VendorServiceError
 from app.modules.vendor.models import VendorInvitation, VendorMember
@@ -68,7 +68,7 @@ class VendorInvitationService:
         now = self.clock()
         if self.repository.find_open_invitation(vendor_id, country_id, normalized, now):
             raise VendorServiceError(409, "An invitation is already open.")
-        account = self.accounts.get_by_email(normalized)
+        account = self.accounts.get_by_email(normalized, portal=AuthPortal.VENDOR)
         user_id = getattr(account, "user_id", None)
         if account is not None and getattr(account, "status", None) != AccountStatus.ACTIVE:
             user_id = None
@@ -132,8 +132,12 @@ class VendorInvitationService:
         if invitation.expires_at <= now:
             raise VendorServiceError(409, "Invitation can no longer be accepted.")
         account = self.accounts.get_by_id(actor.user_id, for_update=True)
-        if account is None or getattr(account, "status", None) != AccountStatus.ACTIVE:
-            raise VendorServiceError(403, "Account cannot accept the invitation.")
+        if (getattr(account, "status", None) != AccountStatus.ACTIVE
+                or getattr(account, "portal", None) != AuthPortal.VENDOR):
+            raise VendorServiceError(
+                403, "Register and sign in with a seller account to accept the invitation.",
+                code="VENDOR_ACCOUNT_REQUIRED",
+            )
         email = getattr(account, "email", None)
         if invitation.user_id is not None and invitation.user_id != actor.user_id:
             raise VendorServiceError(404, "Invitation is unavailable.")

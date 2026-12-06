@@ -13,7 +13,7 @@ from app.modules.identity.notifications import (
     NotificationSender,
     SecurityNotification,
 )
-from app.modules.identity.types import AccountStatus
+from app.modules.identity.types import AccountStatus, AuthPortal
 
 
 class SessionRepositoryProtocol(Protocol):
@@ -180,7 +180,7 @@ class SessionService:
         self._notify(account, "NEW_SESSION")
         return pair
 
-    def rotate(self, raw_refresh_token: str) -> TokenPair:
+    def rotate(self, raw_refresh_token: str, *, portal: AuthPortal | None = None) -> TokenPair:
         """Rotate one refresh token or revoke its family on replay."""
         token_hash = self.digests.digest("refresh-token", raw_refresh_token)
         current = self.repository.get_by_refresh_hash_for_update(token_hash)
@@ -191,7 +191,8 @@ class SessionService:
             current.user_id,
             for_update=True,
         )
-        if account is None or account.status != AccountStatus.ACTIVE:
+        if (account is None or account.status != AccountStatus.ACTIVE
+                or (portal is not None and account.portal != portal)):
             raise SessionError("Refresh session is unavailable.")
         if current.rotated_at is not None:
             self.repository.revoke_family(
@@ -244,11 +245,17 @@ class SessionService:
         ):
             raise SessionError("Refresh session is unavailable.")
 
-    def revoke_by_refresh_token(self, raw_refresh_token: str) -> None:
+    def revoke_by_refresh_token(
+        self, raw_refresh_token: str, *, portal: AuthPortal | None = None,
+    ) -> None:
         """Revoke the current refresh generation when it exists."""
         token_hash = self.digests.digest("refresh-token", raw_refresh_token)
         session = self.repository.get_by_refresh_hash_for_update(token_hash)
         if session is not None and session.revoked_at is None:
+            if portal is not None:
+                account = self.account_repository.get_by_id(session.user_id)
+                if account is None or account.portal != portal:
+                    return
             session.revoked_at = self.clock()
             session.revoke_reason = "LOGOUT"
             self.repository.flush()
@@ -271,7 +278,7 @@ class SessionService:
         keep_current: bool = False,
         reason: str = "USER_REVOKED_ALL",
         notify: bool = True,
-    ) -> None:
+    ) -> AuthPortal:
         """Revoke owned sessions and invalidate prior access tokens.
 
         Args:
@@ -280,6 +287,9 @@ class SessionService:
             keep_current: Whether to preserve `current_session_id`.
             reason: PII-free revocation reason persisted on revoked rows.
             notify: Whether to queue the generic sessions-revoked notice.
+
+        Returns:
+            Portal whose browser credentials can be cleared.
 
         Raises:
             SessionError: If the account is unavailable.
@@ -305,6 +315,7 @@ class SessionService:
         if notify:
             self._notify(account, "SESSIONS_REVOKED")
         self.repository.flush()
+        return account.portal
 
     def _notify(self, account: UserAccount, event_code: str) -> None:
         if self.notifications is None or account.email is None:

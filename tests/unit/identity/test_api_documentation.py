@@ -44,7 +44,12 @@ def test_swagger_documents_separate_portals_and_bearer_auth() -> None:
         for operation in ("register", "login", "otp/verify", "password/forgot", "password/reset"):
             assert f"/api/v1/{portal}/{operation}" in paths
     assert paths["/api/v1/me"]["get"]["security"] == [{"SukiloBearer": []}]
-    assert "security" not in paths["/api/v1/vendor/login"]["post"]
+    login = paths["/api/v1/vendor/login"]["post"]
+    assert "security" not in login
+    assert "seller account credentials" in login["responses"]["401"]["description"]
+    registration = paths["/api/v1/vendor/register"]["post"]
+    assert "separate seller account" in registration["description"]
+    assert "403" in paths["/api/v1/vendor/applications"]["post"]["responses"]
     verify = paths["/api/v1/vendor/otp/verify"]["post"]
     examples = verify["requestBody"]["content"]["application/json"]["examples"]
     assert examples["reset"]["value"]["purpose"] == "RESET"

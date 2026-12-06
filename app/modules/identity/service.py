@@ -56,6 +56,8 @@ class AccountRepositoryProtocol(Protocol):
         self,
         email: str | None,
         phone_e164: str | None,
+        *,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> bool:
         """Return whether an identifier already exists."""
         ...
@@ -65,11 +67,14 @@ class AccountRepositoryProtocol(Protocol):
         email: str,
         *,
         for_update: bool = False,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UserAccount | None:
         """Return an account by normalized email."""
         ...
 
-    def get_by_phone(self, phone_e164: str) -> UserAccount | None:
+    def get_by_phone(
+        self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
         """Return an account by normalized phone."""
         ...
 
@@ -131,6 +136,7 @@ class AccountService:
         password_hash: str,
         first_name: str | None = None,
         last_name: str | None = None,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UserAccount:
         """Create a pending account and local authentication identity.
 
@@ -140,6 +146,7 @@ class AccountService:
             password_hash: Precomputed password hash.
             first_name: Given name, when supplied.
             last_name: Family name, when supplied.
+            portal: Identity namespace to register in.
 
         Returns:
             Staged pending account.
@@ -166,7 +173,7 @@ class AccountService:
                 "IAM_IDENTIFIER_INVALID",
                 "An account identifier is invalid.",
             ) from exc
-        if self.repository.identifier_exists(normalized_email, normalized_phone):
+        if self.repository.identifier_exists(normalized_email, normalized_phone, portal=portal):
             raise AccountConflictError(
                 "IAM_IDENTIFIER_CONFLICT",
                 "An account with the supplied identifier already exists.",
@@ -174,6 +181,7 @@ class AccountService:
         user_id = new_uuid()
         account = UserAccount(
             user_id=user_id,
+            portal=portal,
             email=normalized_email,
             phone_e164=normalized_phone,
             password_hash=password_hash,
@@ -282,12 +290,13 @@ class RegistrationService:
         existing = self.account_repository.get_by_email(
             normalized_email,
             for_update=True,
+            portal=portal,
         )
         password_hash = self.passwords.hash_password(password)
         if existing is not None and existing.status != AccountStatus.PENDING:
             return uuid4()
         if normalized_phone:
-            owner = self.account_repository.get_by_phone(normalized_phone)
+            owner = self.account_repository.get_by_phone(normalized_phone, portal=portal)
             if owner is not None and (existing is None or owner.user_id != existing.user_id):
                 return uuid4()
         now = self.clock()
@@ -306,6 +315,7 @@ class RegistrationService:
                 password_hash=password_hash,
                 first_name=first_name,
                 last_name=last_name,
+                portal=portal,
             )
         return self._send_registration_otp(account, normalized_email, locale_code, now, portal)
 
@@ -323,12 +333,12 @@ class RegistrationService:
             "Registration is unavailable in the selected market.",
         )
 
-    def _pending_registration(self, otp_id: UUID) -> tuple[UserAccount, str]:
+    def _pending_registration(self, otp_id: UUID, portal: AuthPortal) -> tuple[UserAccount, str]:
         user_id = self.otp.repository.get_user_id(otp_id)
         account = None if user_id is None else self.account_repository.get_by_id(
             user_id, for_update=True,
         )
-        if (account is None or account.status != AccountStatus.PENDING
+        if (account is None or account.portal != portal or account.status != AccountStatus.PENDING
                 or not account.email or account.registration_otp_id not in {None, otp_id}):
             raise AccountValidationError(
                 "IAM_REGISTRATION_INVALID", "Registration challenge is unavailable.",
@@ -368,7 +378,7 @@ class RegistrationService:
         self, challenge_id: UUID, *, portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UUID:
         """Resend the current registration OTP after the cooldown."""
-        account, email = self._pending_registration(challenge_id)
+        account, email = self._pending_registration(challenge_id, portal)
         challenge = self.otp.repository.get_for_update(challenge_id)
         if (challenge is None or challenge.purpose != portal.registration_purpose
                 or challenge.channel != OtpChannel.EMAIL
@@ -385,7 +395,7 @@ class RegistrationService:
         self, otp_id: UUID, code: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UserAccount:
         """Verify registration email and activate an eligible account."""
-        account, email = self._pending_registration(otp_id)
+        account, email = self._pending_registration(otp_id, portal)
         now = self.clock()
         self._check_registration_timing(account, now, sending=False)
         try:
@@ -410,7 +420,7 @@ class RegistrationService:
 
 
 class AuthenticationService:
-    """Authenticate global accounts and create refresh sessions."""
+    """Authenticate portal-specific accounts and create refresh sessions."""
 
     def __init__(
         self,
@@ -446,6 +456,7 @@ class AuthenticationService:
         device_name: str | None,
         ip_hash: str | None,
         user_agent_hash: str | None,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> TokenPair:
         """Authenticate one identifier without revealing account existence."""
         if self.countries is not None and country_code is not None:
@@ -459,8 +470,8 @@ class AuthenticationService:
                     "IAM_MARKET_UNAVAILABLE",
                     "Authentication is unavailable in the selected market.",
                 )
-        self._check_login_limits(identifier, ip_hash)
-        account = self._find_account(identifier)
+        self._check_login_limits(identifier, ip_hash, portal)
+        account = self._find_account(identifier, portal)
         encoded_hash = (
             account.password_hash
             if account is not None and account.password_hash is not None
@@ -469,6 +480,7 @@ class AuthenticationService:
         verification = self.passwords.verify_password(password, encoded_hash)
         if (
             account is None
+            or account.password_hash is None
             or not verification.valid
             or account.status != AccountStatus.ACTIVE
         ):
@@ -497,6 +509,7 @@ class AuthenticationService:
         self,
         identifier: str,
         ip_hash: str | None,
+        portal: AuthPortal,
     ) -> None:
         if self.rate_limiter is None or self.digests is None:
             return
@@ -505,7 +518,8 @@ class AuthenticationService:
             identifier.casefold(),
         )
         policy = RateLimitPolicy(limit=10, window=timedelta(minutes=15))
-        self.rate_limiter.check(f"login:identifier:{identifier_hash}", policy)
+        prefix = "vendor:login" if portal == AuthPortal.VENDOR else "login"
+        self.rate_limiter.check(f"{prefix}:identifier:{identifier_hash}", policy)
         if ip_hash is not None:
             self.rate_limiter.check(f"login:ip:{ip_hash}", policy)
 
@@ -520,14 +534,14 @@ class AuthenticationService:
             attributes={"channel": "PASSWORD", "reason_code": outcome},
         )
 
-    def _find_account(self, identifier: str) -> UserAccount | None:
+    def _find_account(self, identifier: str, portal: AuthPortal) -> UserAccount | None:
         try:
             if "@" in identifier:
                 return self.account_repository.get_by_email(
-                    normalize_email(identifier)
+                    normalize_email(identifier), portal=portal,
                 )
             account = self.account_repository.get_by_phone(
-                normalize_phone_e164(identifier)
+                normalize_phone_e164(identifier), portal=portal,
             )
             return account if account and account.phone_verified_at is not None else None
         except IdentifierValidationError:
@@ -587,7 +601,7 @@ class PasswordRecoveryService:
             normalized = normalize_email(email)
         except IdentifierValidationError:
             return new_uuid()
-        account = self.account_repository.get_by_email(normalized)
+        account = self.account_repository.get_by_email(normalized, portal=portal)
         if account is None or account.status != AccountStatus.ACTIVE:
             return new_uuid()
         return self.otp.request(
@@ -608,11 +622,7 @@ class PasswordRecoveryService:
     ) -> str:
         """Exchange a verified reset OTP for a one-time grant."""
         challenge = self.otp.verify(otp_id, portal.reset_purpose, code)
-        if challenge.user_id is None:
-            raise AccountValidationError(
-                "AUTH_RESET_INVALID",
-                "Password reset is unavailable.",
-            )
+        self._require_reset_account(challenge.user_id, portal)
         return self.grants.create(
             user_id=challenge.user_id,
             session_id=None,
@@ -641,15 +651,7 @@ class PasswordRecoveryService:
             action_class=portal.reset_action,
             subject_hash=None,
         )
-        account = self.account_repository.get_by_id(
-            grant.user_id,
-            for_update=True,
-        )
-        if account is None or account.status != AccountStatus.ACTIVE:
-            raise AccountValidationError(
-                "AUTH_RESET_INVALID",
-                "Password reset is unavailable.",
-            )
+        account = self._require_reset_account(grant.user_id, portal, for_update=True)
         account.password_hash = self.passwords.hash_password(new_password)
         self.sessions.revoke_all(account.user_id)
         self.account_repository.flush()
@@ -669,3 +671,11 @@ class PasswordRecoveryService:
                     locale_code=locale_code,
                 )
             )
+
+    def _require_reset_account(
+        self, user_id: UUID | None, portal: AuthPortal, *, for_update: bool = False,
+    ) -> UserAccount:
+        account = self.account_repository.get_by_id(user_id, for_update=for_update) if user_id else None
+        if account is None or account.status != AccountStatus.ACTIVE or account.portal != portal:
+            raise AccountValidationError("AUTH_RESET_INVALID", "Password reset is unavailable.")
+        return account
