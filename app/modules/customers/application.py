@@ -31,6 +31,7 @@ from app.modules.identity.repository import (
     SessionRepository,
 )
 from app.ports.audit import NoOpAuditWriter
+from app.ports.country import bind_country_reader
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,23 +75,24 @@ class CustomerApplicationBuilder:
         repository = CustomerRepository(db)
         transaction = DatabaseTransaction(db)
         clock = self.identity_builder.clock
+        countries = bind_country_reader(self.identity_builder.countries, db)
         preferences = PreferenceService(
             repository=repository,
-            countries=self.identity_builder.countries,
+            countries=countries,
             audit_writer=self.identity_builder.audit_writer,
             transaction=transaction,
             clock=clock,
         )
         consents = ConsentService(
             repository=repository,
-            countries=self.identity_builder.countries,
+            countries=countries,
             audit_writer=self.identity_builder.audit_writer,
             transaction=transaction,
             clock=clock,
         )
         addresses = AddressService(
             repository=repository,
-            countries=self.identity_builder.countries,
+            countries=countries,
             audit_writer=self.identity_builder.audit_writer,
             transaction=transaction,
             clock=clock,
@@ -107,7 +109,7 @@ class CustomerApplicationBuilder:
             digests=identity.digests,
             sessions=identity.sessions,
             notifications=identity.notifications,
-            countries=self.identity_builder.countries,
+            countries=countries,
             audit_writer=self.identity_builder.audit_writer,
             transaction=transaction,
             clock=clock,
@@ -131,7 +133,7 @@ class CustomerApplicationBuilder:
             identity=identity_privacy,
             repository=repository,
             retention=self.retention,
-            countries=self.identity_builder.countries,
+            countries=countries,
             audit_writer=self.identity_builder.audit_writer,
             transaction=transaction,
             clock=clock,
@@ -145,7 +147,7 @@ class CustomerApplicationBuilder:
             otp=identity.otp,
             passwords=identity.passwords,
             digests=identity.digests,
-            countries=self.identity_builder.countries,
+            countries=countries,
             artifacts=self.artifacts or DevelopmentExportArtifactStore(clock),
             audit_writer=self.identity_builder.audit_writer,
             transaction=transaction,

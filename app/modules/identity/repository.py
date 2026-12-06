@@ -13,7 +13,8 @@ from app.modules.identity.models import (
     UserAccount,
     UserSession,
 )
-from app.modules.identity.types import GrantPurpose, OtpPurpose
+from app.modules.identity.models.social_challenge import SocialChallenge
+from app.modules.identity.types import AuthProvider, GrantPurpose, OtpPurpose
 
 
 class AccountRepository:
@@ -96,6 +97,13 @@ class AccountRepository:
         """
         self.db.add(identity)
 
+    def get_provider_user_id(self, provider: AuthProvider, subject: str) -> UUID | None:
+        """Find the account linked to the provider subject; never match email."""
+        return self.db.scalar(select(AuthIdentity.user_id).where(
+            AuthIdentity.provider == provider,
+            AuthIdentity.provider_subject == subject,
+        ))
+
     def flush(self) -> None:
         """Flush staged identity changes without committing."""
         self.db.flush()
@@ -131,6 +139,34 @@ class AccountRepository:
         )
 
 
+class SocialChallengeRepository:
+    """Keep transient sign-in challenges and consume them atomically."""
+
+    def __init__(self, db: Session) -> None:
+        """Use the same transaction as the account and session."""
+        self.db = db
+
+    def add(self, challenge: SocialChallenge, now: datetime) -> None:
+        """Remove expired challenges and stage a new one."""
+        self.db.execute(delete(SocialChallenge).where(SocialChallenge.expires_at <= now))
+        self.db.add(challenge)
+
+    def nonce_digest(self, token: str, provider: str, now: datetime) -> str | None:
+        """Find the nonce digest for an unexpired challenge."""
+        return self.db.scalar(select(SocialChallenge.nonce_digest).where(
+            SocialChallenge.token_digest == token, SocialChallenge.provider == provider,
+            SocialChallenge.expires_at > now,
+        ))
+
+    def consume(self, token: str, provider: str, now: datetime) -> bool:
+        """Delete a live challenge so competing requests cannot both sign in."""
+        statement = delete(SocialChallenge).where(
+            SocialChallenge.token_digest == token, SocialChallenge.provider == provider,
+            SocialChallenge.expires_at > now,
+        ).returning(SocialChallenge.token_digest)
+        return self.db.scalar(statement) is not None
+
+
 class OtpRepository:
     """Persist and lock OTP challenges."""
 
@@ -160,6 +196,12 @@ class OtpRepository:
     def add(self, challenge: OtpChallenge) -> None:
         """Stage an OTP challenge."""
         self.db.add(challenge)
+
+    def get_user_id(self, otp_id: UUID) -> UUID | None:
+        """Find the owner without locking before the account row is locked."""
+        return self.db.scalar(
+            select(OtpChallenge.user_id).where(OtpChallenge.otp_id == otp_id)
+        )
 
     def get_for_update(self, otp_id: UUID) -> OtpChallenge | None:
         """Lock and return an OTP challenge."""

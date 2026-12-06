@@ -55,6 +55,7 @@ from app.modules.vendor.models import (
     Warehouse,
 )
 from app.models.product import Product, ProductImage
+from app.modules.vendor.models.private_document_file import PrivateDocumentFile
 
 __all__ = [
     "Address",
@@ -79,6 +80,7 @@ __all__ = [
     "OfferCountry",
     "OtpChallenge",
     "Permission",
+    "PrivateDocumentFile",
     "Product",
     "ProductAttributeValue",
     "ProductCountry",

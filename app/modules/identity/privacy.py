@@ -158,6 +158,8 @@ class IdentityPrivacyService:
         account.email_verified_at = None
         account.phone_verified_at = None
         account.password_hash = None
+        account.first_name = None
+        account.last_name = None
         account.status = AccountStatus.CLOSED
         account.closed_at = now
         account.auth_version += 1

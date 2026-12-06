@@ -11,7 +11,8 @@ from app.modules.access.vendor_grants import VendorAuthorizer, VendorRoleGranter
 from app.modules.identity.types import AccountStatus
 from app.modules.vendor.applications import AccountReader, ApplicationView
 from app.modules.vendor.errors import VendorServiceError
-from app.modules.vendor.models import VendorMember
+from app.modules.vendor.models import Vendor, VendorCountry, VendorMember
+from app.modules.vendor.onboarding_policy import SellerPolicyService, validate_evidence
 from app.modules.vendor.repository import VendorRepository
 from app.modules.vendor.types import MemberStatus, OnboardingStatus, VendorStatus
 from app.ports.audit import AuditEventInput, AuditWriter, NoOpAuditWriter
@@ -44,6 +45,7 @@ class VendorReviewService:
         consume_step_up: StepUpConsumer,
         *,
         allow_noop_audit: bool = False,
+        policies: SellerPolicyService | None = None,
     ) -> None:
         """Initialize review dependencies."""
         self.repository = repository
@@ -56,6 +58,7 @@ class VendorReviewService:
         self.clock = clock
         self.consume_step_up = consume_step_up
         self.allow_noop_audit = allow_noop_audit
+        self.policies = policies
 
     def list_queue(
         self,
@@ -104,10 +107,11 @@ class VendorReviewService:
         vendor = self._vendor(country.vendor_id)
         self._deny_self(actor, vendor.created_by_user_id)
         self._require_review_permission(actor, "vendor.application.approve", country)
+        now = self.clock()
+        self._require_current_evidence(country, vendor, now)
         applicant = self.accounts.get_by_id(vendor.created_by_user_id, for_update=True)
         if applicant is None or getattr(applicant, "status", None) != AccountStatus.ACTIVE:
             raise VendorServiceError(403, "Applicant account cannot be approved.")
-        now = self.clock()
         country.onboarding_status = OnboardingStatus.APPROVED
         country.approved_at = now
         country.approved_by = actor.user_id
@@ -133,6 +137,34 @@ class VendorReviewService:
         )
         self._stage(actor, country.vendor_country_id, country.country_id, vendor.vendor_id, "APPROVED")
         return _queue_view(vendor, country)
+
+    def _require_current_evidence(
+        self, country: VendorCountry, vendor: Vendor, now: datetime,
+    ) -> None:
+        if self.policies is None:
+            return
+        try:
+            market = self.countries.resolve_country_id(country.country_id)
+        except KeyError:
+            return
+        checklist = self.policies.for_application(country.country_id, vendor.vendor_type)
+        if not checklist.requirements.recheck_on_approval:
+            return
+        if not self.countries.is_operation_enabled(market.country_id, "SELLER_ONBOARDING"):
+            raise VendorServiceError(403, "Seller onboarding is not enabled.")
+        if (
+            country.onboarding_status != OnboardingStatus.SUBMITTED
+            or country.onboarding_policy_version != checklist.policy_version
+            or country.terms_version != checklist.terms_version
+        ):
+            raise VendorServiceError(
+                409, "Submit the application under the current checklist before approval.",
+                code="VENDOR_RESUBMISSION_REQUIRED",
+            )
+        validate_evidence(
+            checklist.requirements, country,
+            self.repository.list_documents(country.vendor_country_id), now,
+        )
 
     def reject(
         self,

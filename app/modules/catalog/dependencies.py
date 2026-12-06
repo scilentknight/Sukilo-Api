@@ -18,6 +18,7 @@ from app.modules.identity.grants import AuthGrantError
 from app.modules.identity.types import GrantPurpose
 from app.modules.vendor.repository import VendorRepository
 from app.modules.vendor.types import OnboardingStatus
+from app.ports.country import bind_country_reader
 from app.ports.document_storage import MemoryDocumentStorage
 from app.ports.vendor_scope import SessionVendorScopeReader
 
@@ -79,7 +80,7 @@ def get_catalog_service(
         )
     return CatalogTaxonomyService(
         CatalogRepository(db),
-        builder.countries,
+        bind_country_reader(builder.countries, db),
         AssignmentVendorAuthorizer(db, builder.clock),
         VendorApprovedSellerLookup(db),
         consume,
@@ -110,7 +111,7 @@ def get_offer_service(
         )
     return CatalogOfferService(
         CatalogRepository(db),
-        builder.countries,
+        bind_country_reader(builder.countries, db),
         AssignmentVendorAuthorizer(db, builder.clock),
         VendorApprovedSellerLookup(db),
         SessionVendorScopeReader(db),

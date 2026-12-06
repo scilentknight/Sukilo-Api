@@ -53,12 +53,12 @@ class RecordingAudit:
 
 @pytest.fixture(scope="module")
 def store_database_url() -> Iterator[str]:
-    """Upgrade an empty database through the store permission seed."""
+    """Upgrade an empty database to the runtime store schema."""
     database_url = _create_temporary_database()
     if database_url is None:
         pytest.skip("Configured PostgreSQL database is unavailable.")
     try:
-        _alembic(database_url, "upgrade", "20261028_0030")
+        _alembic(database_url, "upgrade", "head")
         yield database_url
     finally:
         _drop_database(database_url)
@@ -148,10 +148,8 @@ def test_activation_enables_only_the_checked_country(session: Session) -> None:
     assert view.status is StorefrontStatus.ACTIVE
     assert uae_country.selling_enabled is False
     assert session.scalar(text("SELECT count(*) FROM public.products")) == 0
-    catalog_tables = session.scalar(
-        text("SELECT count(*) FROM information_schema.tables WHERE table_schema = 'catalog'")
-    )
-    assert catalog_tables == 0
+    assert session.scalar(text("SELECT count(*) FROM catalog.product")) == 0
+    assert session.scalar(text("SELECT count(*) FROM catalog.seller_offer")) == 0
     secret = session.scalar(
         select(VendorPayoutAccount.account_number_encrypted).where(
             VendorPayoutAccount.vendor_payout_account_id == payout.vendor_payout_account_id

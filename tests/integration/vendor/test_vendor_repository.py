@@ -169,12 +169,12 @@ def _vendor_tables(database_url: str) -> set[str]:
 
 @pytest.fixture(scope="module")
 def upgraded_database_url() -> Iterator[str]:
-    """Upgrade an empty database through the vendor foundation."""
+    """Upgrade an empty database to the schema expected by runtime models."""
     database_url = _create_temporary_database()
     if database_url is None:
         pytest.skip("Configured PostgreSQL database is unavailable.")
     try:
-        _alembic(database_url, "upgrade", "20261028_0022")
+        _alembic(database_url, "upgrade", "head")
         yield database_url
     finally:
         _drop_database(database_url)
@@ -199,11 +199,11 @@ def session(upgraded_database_url: str) -> Iterator[Session]:
 
 def test_upgrade_creates_vendor_tables(upgraded_database_url: str) -> None:
     """Create the vendor schema and its three foundation tables."""
-    assert _vendor_tables(upgraded_database_url) == {
+    assert {
         "vendor",
         "vendor_country",
         "vendor_member",
-    }
+    } <= _vendor_tables(upgraded_database_url)
 
 
 def test_downgrade_returns_to_identity_head() -> None:
@@ -213,6 +213,7 @@ def test_downgrade_returns_to_identity_head() -> None:
         pytest.skip("Configured PostgreSQL database is unavailable.")
     try:
         _alembic(database_url, "upgrade", "20261028_0022")
+        assert _vendor_tables(database_url) == {"vendor", "vendor_country", "vendor_member"}
         _alembic(database_url, "downgrade", "20261012_0018")
         assert _vendor_tables(database_url) == set()
         engine = create_engine(database_url, poolclass=NullPool)

@@ -19,14 +19,17 @@ from app.modules.access.vendor_grants import (
 from app.modules.identity.grants import AuthGrantError
 from app.modules.identity.repository import AccountRepository
 from app.modules.identity.types import GrantPurpose
+from app.modules.market.repository import DatabaseCountryReader
 from app.modules.vendor.account_cipher import FernetAccountCipher
 from app.modules.vendor.applications import VendorApplicationService
+from app.modules.vendor.document_storage import DatabaseDocumentStorage
 from app.modules.vendor.errors import VendorServiceError
 from app.modules.vendor.invitations import VendorInvitationService
+from app.modules.vendor.onboarding_policy import SellerPolicyService
 from app.modules.vendor.repository import VendorRepository
 from app.modules.vendor.reviews import VendorReviewService
 from app.modules.vendor.storefront import VendorStorefrontService
-from app.ports.document_storage import MemoryDocumentStorage
+from app.ports.country import bind_country_reader
 
 
 def commit_vendor(db: Session, action):
@@ -55,14 +58,29 @@ def get_application_service(
 ) -> VendorApplicationService:
     """Build the seller application service for one request."""
     builder = _builder(request)
+    countries = bind_country_reader(builder.countries, db)
     return VendorApplicationService(
         VendorRepository(db),
         AccountRepository(db),
-        builder.countries,
-        _storage(request),
+        countries,
+        DatabaseDocumentStorage(
+            db, settings.VENDOR_DOCUMENT_ENCRYPTION_KEY,
+            require_encryption=settings.APP_ENV.casefold() == "production",
+        ),
         AssignmentVendorAuthorizer(db, builder.clock),
         builder.clock,
+        policies=SellerPolicyService(countries, DatabaseCountryReader(db), builder.clock),
     )
+
+
+def get_seller_policy_service(
+    request: Request,
+    db: Annotated[Session, Depends(get_db)],
+) -> SellerPolicyService:
+    """Build the public seller checklist service."""
+    builder = _builder(request)
+    countries = DatabaseCountryReader(db)
+    return SellerPolicyService(countries, countries, builder.clock)
 
 
 def get_review_service(
@@ -72,6 +90,7 @@ def get_review_service(
 ) -> VendorReviewService:
     """Build the seller review service for one request."""
     builder = _builder(request)
+    countries = bind_country_reader(builder.countries, db)
     grants = access.assignments.grants
     def consume(token: str, actor: AuthContext, action_class: str) -> None:
         """Consume a session-bound step-up grant."""
@@ -86,7 +105,7 @@ def get_review_service(
     return VendorReviewService(
         VendorRepository(db),
         AccountRepository(db),
-        builder.countries,
+        countries,
         AssignmentVendorAuthorizer(db, builder.clock),
         SessionVendorRoleGranter(db),
         builder.audit_writer,
@@ -94,6 +113,7 @@ def get_review_service(
         builder.clock,
         consume,
         allow_noop_audit=settings.APP_ENV.casefold() != "production",
+        policies=SellerPolicyService(countries, DatabaseCountryReader(db), builder.clock),
     )
 
 
@@ -106,7 +126,7 @@ def get_invitation_service(
     return VendorInvitationService(
         VendorRepository(db),
         AccountRepository(db),
-        builder.countries,
+        bind_country_reader(builder.countries, db),
         AssignmentVendorAuthorizer(db, builder.clock),
         SessionVendorRoleGranter(db),
         builder.clock,
@@ -121,7 +141,7 @@ def get_storefront_service(
     builder = _builder(request)
     return VendorStorefrontService(
         VendorRepository(db),
-        builder.countries,
+        bind_country_reader(builder.countries, db),
         AssignmentVendorAuthorizer(db, builder.clock),
         _cipher(request),
         builder.audit_writer,
@@ -136,15 +156,6 @@ def _builder(request: Request) -> AccessApplicationBuilder:
     if not isinstance(builder, AccessApplicationBuilder):
         raise HTTPException(status_code=503, detail="Vendor services are unavailable.")
     return builder
-
-
-def _storage(request: Request) -> MemoryDocumentStorage:
-    """Reuse one in-process document store for the application lifetime."""
-    storage = getattr(request.app.state, "vendor_document_storage", None)
-    if not isinstance(storage, MemoryDocumentStorage):
-        storage = MemoryDocumentStorage()
-        request.app.state.vendor_document_storage = storage
-    return storage
 
 
 def _cipher(request: Request) -> FernetAccountCipher:

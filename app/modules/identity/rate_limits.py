@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from redis.exceptions import RedisError
+
 
 @dataclass(frozen=True, slots=True)
 class RateLimitPolicy:
@@ -26,6 +28,10 @@ class RateLimitExceeded(Exception):
         """
         self.retry_after_seconds = retry_after_seconds
         super().__init__("Authentication request rate limit exceeded.")
+
+
+class RateLimitUnavailable(Exception):
+    """Report that the configured rate-limit backend could not enforce a limit."""
 
 
 class RateLimiter(Protocol):
@@ -68,12 +74,12 @@ class RedisRateLimiter:
     def check(self, key: str, policy: RateLimitPolicy) -> None:
         """Consume one allowance or raise with Redis TTL."""
         window_ms = max(1, math.ceil(policy.window.total_seconds() * 1000))
-        count, ttl_ms = self.client.eval(
-            _FIXED_WINDOW_SCRIPT,
-            1,
-            f"{self.prefix}:{key}",
-            window_ms,
-        )
+        try:
+            count, ttl_ms = self.client.eval(
+                _FIXED_WINDOW_SCRIPT, 1, f"{self.prefix}:{key}", window_ms,
+            )
+        except RedisError as exc:
+            raise RateLimitUnavailable("Authentication is temporarily unavailable.") from exc
         if count > policy.limit:
             raise RateLimitExceeded(max(1, math.ceil(ttl_ms / 1000)))
 

@@ -137,14 +137,16 @@ class ProductCreateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    vendor_id: UUID
-    country_code: str = Field(min_length=2, max_length=2)
-    category_id: UUID
-    brand_id: UUID
+    vendor_id: UUID = Field(description="Copy the organization ID from the vendor application.")
+    country_code: str = Field(min_length=2, max_length=2, examples=["NP"])
+    category_id: UUID = Field(description="Choose a category enabled for the selected country.")
+    brand_id: UUID = Field(description="Choose a brand approved for the selected country.")
     locale_code: str = Field(min_length=2, max_length=16)
     name: str = Field(min_length=1, max_length=200)
     description: str | None = None
-    attributes: list[AttributeValueRequest] = Field(default_factory=list)
+    attributes: list[AttributeValueRequest] = Field(
+        default_factory=list, json_schema_extra={"default": []},
+    )
 
 
 class ProductResponse(BaseModel):
@@ -161,8 +163,10 @@ class SkuCreateRequest(BaseModel):
 
     vendor_id: UUID
     country_code: str = Field(min_length=2, max_length=2)
-    sku_code: str = Field(min_length=1, max_length=80)
-    attributes: list[AttributeValueRequest] = Field(default_factory=list)
+    sku_code: str = Field(min_length=1, max_length=80, examples=["DEMO-SHIRT-BLUE-M"])
+    attributes: list[AttributeValueRequest] = Field(
+        default_factory=list, json_schema_extra={"default": []},
+    )
 
 
 class SkuResponse(BaseModel):
@@ -219,13 +223,13 @@ class OfferCreateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    vendor_id: UUID
-    store_id: UUID
-    sku_id: UUID
-    country_code: str = Field(min_length=2, max_length=2)
-    seller_sku: str = Field(min_length=1, max_length=80)
-    list_price: Decimal
-    currency_code: str = Field(min_length=3, max_length=3)
+    vendor_id: UUID = Field(description="Copy the organization ID from the vendor application.")
+    store_id: UUID = Field(description="Copy the active store ID for this vendor and country.")
+    sku_id: UUID = Field(description="Copy the ID returned when creating or selecting a product SKU.")
+    country_code: str = Field(min_length=2, max_length=2, examples=["NP"])
+    seller_sku: str = Field(min_length=1, max_length=80, examples=["SELLER-BLUE-M"])
+    list_price: Decimal = Field(examples=["1200.00"])
+    currency_code: str = Field(min_length=3, max_length=3, examples=["NPR"])
 
 
 class OfferPublishRequest(BaseModel):

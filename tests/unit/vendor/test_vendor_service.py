@@ -24,6 +24,9 @@ class RecordingRepository:
         """Record one staged country application."""
         self.countries.append(country)
 
+    def flush(self) -> None:
+        """Keep staged in-memory rows immediately visible."""
+
     def commit(self) -> None:
         """Record a commit if the service incorrectly owns the transaction."""
         self.commits += 1

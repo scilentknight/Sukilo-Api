@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_TTL_SECONDS: int = 2_592_000
     OTP_TTL_SECONDS: int = 300
     OTP_MAX_ATTEMPTS: int = 5
-    OTP_RESEND_COOLDOWN_SECONDS: int = 60
+    OTP_RESEND_COOLDOWN_SECONDS: int = Field(default=30, ge=1)
     PASSWORD_RESET_TTL_SECONDS: int = 600
     AUTH_DIGEST_PEPPER_REFERENCE: str | None = None
     REDIS_URL: str | None = None
@@ -78,7 +78,10 @@ class Settings(BaseSettings):
     AUTH_COOKIE_SAMESITE: str = "lax"
     AUTH_COOKIE_NAME: str = "sukilo_refresh"
     AUTH_CSRF_COOKIE_NAME: str = "sukilo_csrf"
+    GOOGLE_OAUTH_CLIENT_ID: str | None = None
+    APPLE_SERVICES_ID: str | None = None
     PAYOUT_ENCRYPTION_KEY: str | None = None
+    VENDOR_DOCUMENT_ENCRYPTION_KEY: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -1,6 +1,6 @@
 """Test country review decisions and audit redaction."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,15 +10,18 @@ from app.core.transactions import DatabaseTransaction
 from app.modules.access.vendor_grants import VendorGrantError
 from app.modules.identity.types import AccountStatus
 from app.modules.vendor.errors import VendorServiceError
-from app.modules.vendor.models import Vendor, VendorCountry, VendorMember
+from app.modules.vendor.models import Vendor, VendorCountry, VendorDocument, VendorMember
+from app.modules.vendor.onboarding_policy import EvidenceRequirements, SellerChecklist
 from app.modules.vendor.reviews import VendorReviewService
 from app.modules.vendor.types import (
+    DocumentType,
     OnboardingStatus,
     VendorStatus,
     VendorType,
     VerificationStatus,
 )
 from app.ports.audit import AuditEventInput, NoOpAuditWriter
+from app.ports.country import CountryReference
 
 NOW = datetime(2026, 10, 28, tzinfo=UTC)
 APPLICANT = UUID(int=1)
@@ -69,6 +72,7 @@ class Repository:
             version=1,
         )
         self.members: list[VendorMember] = []
+        self.documents: list[VendorDocument] = []
 
     def get_vendor(self, vendor_id: UUID, *, for_update: bool = False) -> Vendor | None:
         """Return the stored vendor."""
@@ -87,6 +91,11 @@ class Repository:
     def add_member(self, member: VendorMember) -> None:
         """Record a membership."""
         self.members.append(member)
+
+    def list_documents(self, vendor_country_id: UUID) -> list[VendorDocument]:
+        """Return the documents for the stored application."""
+        assert vendor_country_id == self.country.vendor_country_id
+        return self.documents
 
     def list_countries_for_review(self, country_id: UUID) -> list[VendorCountry]:
         """Return the application when it is in the requested market."""
@@ -147,6 +156,35 @@ class Audit:
         """Record one event."""
         del transaction
         self.events.append(event)
+
+
+class UaePolicies:
+    """Provide an effective UAE checklist for review validation."""
+
+    def for_application(self, country_id: UUID, vendor_type: VendorType) -> SellerChecklist:
+        """Require a licence that is still valid at the time of approval."""
+        assert country_id == UAE
+        return SellerChecklist(
+            country_code="AE", vendor_type=vendor_type, policy_version=2, terms_version="dev-1",
+            requirements=EvidenceRequirements(
+                documents={DocumentType.REGISTRATION: "Trade licence"},
+                document_expiry_required=(DocumentType.REGISTRATION,),
+                recheck_on_approval=True,
+            ),
+        )
+
+
+class UaeMarket:
+    """Return one active marketplace for UAE review tests."""
+
+    def resolve_country_id(self, country_id: UUID) -> CountryReference:
+        """Resolve the UAE market."""
+        assert country_id == UAE
+        return CountryReference(country_id, "AE", "ACTIVE")
+
+    def is_operation_enabled(self, country_id: UUID, operation: str) -> bool:
+        """Allow seller onboarding in the UAE."""
+        return country_id == UAE and operation == "SELLER_ONBOARDING"
 
 
 def _service(
@@ -212,6 +250,42 @@ def test_nepal_reviewer_cannot_approve_uae() -> None:
     assert captured.value.status_code == 403
     assert repository.country.onboarding_status is OnboardingStatus.SUBMITTED
     assert repository.members == []
+
+
+@pytest.mark.parametrize(("version", "status", "expiry_days", "error"), [
+    (1, OnboardingStatus.SUBMITTED, 1, "VENDOR_RESUBMISSION_REQUIRED"),
+    (2, OnboardingStatus.REVIEW, 1, "VENDOR_RESUBMISSION_REQUIRED"),
+    (2, OnboardingStatus.SUBMITTED, -1, "VENDOR_EVIDENCE_INCOMPLETE"),
+    (2, OnboardingStatus.SUBMITTED, 1, None),
+])
+def test_uae_review_requires_a_current_submission_and_licence(
+    version: int, status: OnboardingStatus, expiry_days: int, error: str | None,
+) -> None:
+    """Prevent approval after the policy or licence becomes stale."""
+    repository = Repository(UAE)
+    repository.country.onboarding_policy_version = version
+    repository.country.onboarding_status = status
+    repository.country.terms_version = "dev-1"
+    repository.documents.append(VendorDocument(
+        document_type=DocumentType.REGISTRATION, verification_status=VerificationStatus.PENDING,
+        expires_at=NOW + timedelta(days=expiry_days),
+    ))
+    grants = Grants()
+    service = VendorReviewService(
+        repository, Accounts(), UaeMarket(), Authorizer(UAE), grants, Audit(),
+        DatabaseTransaction(object()), lambda: NOW, lambda token, actor, action_class: None,
+        policies=UaePolicies(),
+    )
+    if error is None:
+        assert service.approve(
+            _reviewer(), repository.country.vendor_country_id, step_up_token="grant",
+        ).onboarding_status == OnboardingStatus.APPROVED
+        assert grants.owners
+    else:
+        with pytest.raises(VendorServiceError) as failure:
+            service.approve(_reviewer(), repository.country.vendor_country_id, step_up_token="grant")
+        assert failure.value.code == error
+        assert not grants.owners
 
 
 def test_applicant_cannot_approve_own_application() -> None:

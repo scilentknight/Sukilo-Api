@@ -327,7 +327,11 @@ def start_identifier_change(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[CustomerApplication, Depends(get_customer_application)],
 ) -> IdentifierChangeChallengeResponse:
-    """Start one owned identifier verification challenge."""
+    """Request a code for exactly one new email or phone.
+
+    Copy `challenge_id` from the 202 response into `POST /api/v1/auth/otp/verify`.
+    Authorize with the same session and use `VERIFY_EMAIL` or `VERIFY_PHONE`.
+    """
     try:
         command = RequestIdentifierChange(
             actor=context,
@@ -356,7 +360,12 @@ def confirm_identifier_change(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[CustomerApplication, Depends(get_customer_application)],
 ) -> None:
-    """Confirm one verified identifier replacement."""
+    """Finish the change with the grant from verifying the candidate code.
+
+    Send the same `new_email` or `new_phone_e164` originally requested with
+    the `grant` returned by `POST /api/v1/auth/otp/verify`. A successful 204
+    response has no body.
+    """
     try:
         command = ConfirmIdentifierChange(
             actor=context,
@@ -635,6 +644,9 @@ def _profile_response(view: ProfileView) -> ProfileResponse:
     return ProfileResponse(
         user_id=view.user_id,
         status=view.status,
+        first_name=view.first_name,
+        last_name=view.last_name,
+        full_name=view.full_name,
         email_masked=view.email_masked,
         phone_masked=view.phone_masked,
         email_verified=view.email_verified,

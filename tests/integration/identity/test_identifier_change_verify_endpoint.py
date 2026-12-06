@@ -95,7 +95,8 @@ def test_verify_candidate_otp_requires_bearer_authentication() -> None:
         "/api/v1/auth/otp/verify",
         json=_payload("VERIFY_EMAIL"),
     )
-    assert response.status_code == 400
+    assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
     assert application.calls == []
     assert database.events == ["rollback"]
 
@@ -139,5 +140,6 @@ def test_public_otp_request_does_not_enable_data_export() -> None:
             "locale_code": "en-NP",
         },
     )
-    assert response.status_code == 400
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "purpose"]
     assert database.events == []

@@ -130,7 +130,9 @@ give `COUNTRY_ADMIN` the approve permission. Do not seed `STORE_STAFF`.
 
 ## Routes
 
-All routes require `Authorization: Bearer`.
+The [seller registration walkthrough](../registration-and-seller-onboarding.md)
+covers public signup and the country checklist, private evidence, and submission.
+All routes below require `Authorization: Bearer`.
 
 | Method and path | Caller | Result |
 | --- | --- | --- |
@@ -158,8 +160,8 @@ Country comes from `country_code` on the request and is resolved with
 
 - The account is `ACTIVE`.
 - The country allows seller onboarding.
-- Legal name, display name, vendor type, and the country's required document
-  types are present.
+- Legal name, display name, vendor type, and the effective country/entity
+  checklist's private fields and documents are present.
 - `terms_version` is the active seller terms for that country, and
   `terms_accepted_at` is set.
 - Status becomes `SUBMITTED`.

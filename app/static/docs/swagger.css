@@ -1,0 +1,217 @@
+@import url("https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css");
+@import url("https://fonts.googleapis.com/css2?family=Nunito:wght@400..800&display=swap");
+
+:root {
+  color-scheme: light;
+  --docs-font: "Nunito", system-ui, sans-serif;
+  --docs-bg: #f3f6fb;
+  --docs-surface: #fff;
+  --docs-ink: #17263d;
+  --docs-muted: #465974;
+  --docs-outline: #cdd8e7;
+  --docs-accent: #1d51a8;
+}
+
+body {
+  margin: 0;
+  background: var(--docs-bg);
+}
+
+.swagger-ui .topbar {
+  display: none;
+}
+
+.swagger-ui,
+.swagger-ui :is(input, select, button, label, p, li, th, h1, h2, h3, h4, h5),
+.swagger-ui :is(.info .title, .opblock-tag, .opblock .opblock-summary-method, .opblock .opblock-summary-description,
+  .opblock-description-wrapper .renderedMarkdown, .parameter__name, .response-col_status, .response-col_description) {
+  font-family: var(--docs-font);
+  color: var(--docs-ink);
+}
+
+.swagger-ui .wrapper {
+  box-sizing: border-box;
+  max-width: 1340px;
+  padding-inline: clamp(14px, 3vw, 36px);
+}
+
+.swagger-ui .info {
+  margin: 30px 0 18px;
+  padding: clamp(20px, 4vw, 40px);
+  border: 1px solid var(--docs-outline);
+  border-top: 4px solid var(--docs-accent);
+  border-radius: 16px;
+  background: linear-gradient(145deg, #fff 50%, #ecf3ff);
+}
+
+.swagger-ui .info .title {
+  margin: 0 0 10px;
+  font-size: clamp(27px, 4vw, 42px);
+  font-weight: 800;
+}
+
+.swagger-ui .info .main a,
+.swagger-ui .info .description a,
+.swagger-ui .opblock a {
+  color: var(--docs-accent);
+}
+
+.swagger-ui .info :is(p, li),
+.swagger-ui .opblock-description-wrapper p {
+  line-height: 1.55;
+  color: var(--docs-muted);
+}
+
+.swagger-ui .scheme-container {
+  margin-bottom: 16px;
+  padding-block: 12px;
+  border-block: 1px solid var(--docs-outline);
+  background: var(--docs-surface);
+  box-shadow: none;
+}
+
+.swagger-ui .filter-container {
+  margin: 14px 0;
+  padding: 0;
+}
+
+.swagger-ui .filter .operation-filter-input {
+  margin: 0;
+  min-height: 44px;
+  border: 1px solid var(--docs-outline);
+  border-radius: 9px;
+  background: var(--docs-surface);
+  font-size: 15px;
+}
+
+.swagger-ui .opblock-tag-section {
+  margin-bottom: 12px;
+  border: 1px solid var(--docs-outline);
+  border-radius: 12px;
+  background: var(--docs-surface);
+}
+
+.swagger-ui .opblock-tag {
+  margin: 0;
+  padding: 14px 16px;
+  border-bottom: 0;
+  border-radius: 12px;
+  font-size: 19px;
+  font-weight: 800;
+}
+
+.swagger-ui .opblock-tag:hover {
+  background: #edf4ff;
+}
+
+.swagger-ui .opblock-tag small {
+  color: var(--docs-muted);
+  font-family: var(--docs-font);
+  font-size: 13px;
+}
+
+.swagger-ui .opblock {
+  margin: 10px 12px;
+  border-radius: 9px;
+  box-shadow: none;
+}
+
+.swagger-ui .opblock :is(.opblock-summary-method, .opblock-summary-description) {
+  font-size: 13px;
+}
+
+.swagger-ui .opblock .opblock-summary-method {
+  color: #fff;
+  text-shadow: none;
+  background: var(--method-color, #405574);
+  border-radius: 5px;
+}
+
+.swagger-ui .opblock-get { --method-color: #1452a5; }
+.swagger-ui .opblock-post { --method-color: #17613e; }
+.swagger-ui .opblock-put { --method-color: #8d4703; }
+.swagger-ui .opblock-patch { --method-color: #6251a0; }
+.swagger-ui .opblock-delete { --method-color: #a52c3b; }
+
+.swagger-ui .opblock .opblock-section-header {
+  background: var(--docs-surface);
+  box-shadow: inset 0 -1px var(--docs-outline);
+}
+
+.swagger-ui .opblock-description-wrapper .renderedMarkdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--docs-outline);
+  border-radius: 8px;
+  background: var(--docs-surface);
+  text-align: left;
+}
+
+.swagger-ui .opblock-description-wrapper .renderedMarkdown table :is(th, td) {
+  padding: 9px 11px;
+  border: 0;
+  border-bottom: 1px solid var(--docs-outline);
+  vertical-align: top;
+}
+
+.swagger-ui .opblock-description-wrapper .renderedMarkdown table th {
+  background: #eaf1fc;
+  white-space: nowrap;
+}
+
+.swagger-ui .renderedMarkdown :not(pre) > code {
+  color: #204479;
+  background: #edf2fa;
+}
+
+.swagger-ui .opblock-description-wrapper .renderedMarkdown tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.swagger-ui .btn {
+  border-radius: 7px;
+  box-shadow: none;
+}
+
+.swagger-ui .btn.authorize,
+.swagger-ui .btn.execute {
+  border-color: var(--docs-accent);
+  background: var(--docs-accent);
+  color: #fff;
+}
+
+.swagger-ui .btn.authorize svg {
+  fill: #fff;
+}
+
+.swagger-ui :is(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 3px solid var(--docs-accent);
+  outline-offset: 3px;
+}
+
+@media (max-width: 680px) {
+  .swagger-ui .opblock-tag {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .swagger-ui .opblock-tag small {
+    width: 100%;
+    padding: 0;
+  }
+
+  .swagger-ui .opblock {
+    margin-inline: 8px;
+  }
+
+  .swagger-ui .opblock .opblock-summary-control {
+    flex-wrap: wrap;
+    row-gap: 5px;
+  }
+
+  .swagger-ui .opblock .opblock-summary-description {
+    flex-basis: 100%;
+    padding-inline: 0;
+  }
+}

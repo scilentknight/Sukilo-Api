@@ -31,7 +31,7 @@ from app.modules.identity.security_events import (
     SecurityObservability,
 )
 from app.ports.audit import AuditWriter, NoOpAuditWriter
-from app.ports.country import CountryReader
+from app.ports.country import CountrySource, bind_country_reader
 
 
 class AuthorizationDeniedError(Exception):
@@ -99,7 +99,7 @@ class AccessApplicationBuilder:
         self,
         *,
         digests: DigestService,
-        countries: CountryReader,
+        countries: CountrySource,
         audit_writer: AuditWriter,
         cache_backend: CacheBackend,
         clock: Callable[[], datetime],
@@ -144,7 +144,7 @@ class AccessApplicationBuilder:
             repository=repository,
             accounts=AccountRepository(db),
             grants=grants,
-            countries=self.countries,
+            countries=bind_country_reader(self.countries, db),
             policy_evaluator=evaluator,
             audit_writer=self.audit_writer,
             transaction=DatabaseTransaction(db),

@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.modules.access.bootstrap import configure_access
 from app.modules.customers.bootstrap import configure_customers
 from app.modules.identity.bootstrap import configure_identity
+from app.modules.market.repository import DatabaseCountryReader
 from app.services.embedding_service import EmbeddingService
 from app.services.vector_service import VectorService
 
@@ -56,7 +57,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.identity_application_factory = None
     app.state.access_application_factory = None
     app.state.customer_application_factory = None
-    configure_identity(app, settings)
+    configure_identity(app, settings, countries=DatabaseCountryReader)
     configure_access(app, settings)
     configure_customers(app, settings)
     if settings.ENABLE_VECTOR_STACK:

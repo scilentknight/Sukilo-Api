@@ -43,6 +43,9 @@ class ProfileView:
     last_login_at: datetime | None
     preferences: PreferenceView | None
     current_session: CurrentSessionView
+    first_name: str | None = None
+    last_name: str | None = None
+    full_name: str | None = None
 
 
 class ProfileService:
@@ -86,6 +89,9 @@ class ProfileService:
             phone_verified=account.phone_verified_at is not None,
             created_at=account.created_at,
             last_login_at=account.last_login_at,
+            first_name=account.first_name,
+            last_name=account.last_name,
+            full_name=account.full_name,
             preferences=self.preferences.get_preferences(actor),
             current_session=current,
         )

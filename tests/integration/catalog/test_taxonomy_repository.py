@@ -46,12 +46,12 @@ class Consume:
 
 @pytest.fixture(scope="module")
 def taxonomy_database_url() -> Iterator[str]:
-    """Upgrade an empty database through the taxonomy permission seed."""
+    """Upgrade an empty database to the runtime taxonomy schema."""
     database_url = _create_temporary_database()
     if database_url is None:
         pytest.skip("Configured PostgreSQL database is unavailable.")
     try:
-        _alembic(database_url, "upgrade", "20261028_0035")
+        _alembic(database_url, "upgrade", "head")
         yield database_url
     finally:
         _drop_database(database_url)
@@ -173,14 +173,8 @@ def _link_repeated_brand(session: Session, service, owner_id, reviewer_id, vendo
         )
     assert retired.value.code == "BRAND_RETIRED"
     assert session.scalar(text("SELECT count(*) FROM public.products")) == 0
-    offer_tables = session.scalar(
-        text(
-            "SELECT count(*) FROM information_schema.tables "
-            "WHERE table_schema = 'catalog' "
-            "AND table_name IN ('product', 'sku', 'media_asset', 'seller_offer')"
-        )
-    )
-    assert offer_tables == 0
+    for table in ("product", "sku", "media_asset", "seller_offer"):
+        assert session.scalar(text(f"SELECT count(*) FROM catalog.{table}")) == 0
 
 
 def _activate(db: Session, user_id) -> None:

@@ -206,7 +206,10 @@ class CustomerExportService:
         grant: str,
     ) -> DataExportRequest:
         """Consume verification and create one idempotent pending request."""
-        country = self.countries.resolve_country(country_code.upper())
+        try:
+            country = self.countries.resolve_country(country_code.upper())
+        except KeyError as exc:
+            raise CustomerExportError("Country is unavailable.") from exc
         self._bind_self(actor, country.country_id, "DATA_EXPORT")
         existing = self.repository.get_export_by_key(
             actor.user_id,

@@ -19,8 +19,15 @@ def test_user_account_uses_iam_schema_and_expected_columns() -> None:
     assert {column.name for column in table.columns} == {
         "user_id",
         "email",
+        "first_name",
+        "last_name",
         "phone_e164",
         "password_hash",
+        "registration_otp_id",
+        "registration_otp_sent_at",
+        "registration_otp_locked_until",
+        "registration_otp_failures",
+        "registration_locale_code",
         "email_verified_at",
         "phone_verified_at",
         "status",
@@ -31,6 +38,13 @@ def test_user_account_uses_iam_schema_and_expected_columns() -> None:
         "updated_at",
         "version",
     }
+
+
+def test_full_name_preserves_legacy_accounts_without_inventing_names() -> None:
+    """Derive a full name only from data the account has."""
+    models = _load_identity_models()
+    assert models.UserAccount().full_name is None
+    assert models.UserAccount(first_name="Aayush", last_name="Sharma").full_name == "Aayush Sharma"
 
 
 def test_user_account_declares_identifier_indexes_and_status_check() -> None:

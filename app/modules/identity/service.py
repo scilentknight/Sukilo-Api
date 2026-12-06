@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from math import ceil
 from typing import Protocol
 from uuid import UUID, uuid4
 
@@ -21,18 +22,22 @@ from app.modules.identity.notifications import (
     NotificationSender,
     SecurityNotification,
 )
-from app.modules.identity.otp import OtpError, OtpService
+from app.modules.identity.otp import OtpCodeInvalidError, OtpError, OtpService
 from app.modules.identity.passwords import PasswordHasher
-from app.modules.identity.rate_limits import RateLimitPolicy, RateLimiter
+from app.modules.identity.rate_limits import RateLimitExceeded, RateLimitPolicy, RateLimiter
 from app.modules.identity.sessions import SessionService, TokenPair
 from app.modules.identity.types import (
     AccountStatus,
+    AuthPortal,
     AuthProvider,
     GrantPurpose,
     OtpChannel,
     OtpPurpose,
 )
 from app.ports.country import CountryReader
+
+_REGISTRATION_RESEND_INTERVAL = timedelta(seconds=30)
+_REGISTRATION_LOCK_INTERVAL = timedelta(minutes=5)
 
 
 class AccountRepositoryProtocol(Protocol):
@@ -124,6 +129,8 @@ class AccountService:
         email: str,
         phone_e164: str | None,
         password_hash: str,
+        first_name: str | None = None,
+        last_name: str | None = None,
     ) -> UserAccount:
         """Create a pending account and local authentication identity.
 
@@ -131,6 +138,8 @@ class AccountService:
             email: Required email address.
             phone_e164: Optional phone number.
             password_hash: Precomputed password hash.
+            first_name: Given name, when supplied.
+            last_name: Family name, when supplied.
 
         Returns:
             Staged pending account.
@@ -168,6 +177,8 @@ class AccountService:
             email=normalized_email,
             phone_e164=normalized_phone,
             password_hash=password_hash,
+            first_name=first_name,
+            last_name=last_name,
             status=AccountStatus.PENDING,
         )
         identity = AuthIdentity(
@@ -235,6 +246,7 @@ class RegistrationService:
         otp: OtpService,
         countries: CountryReader,
         clock: Callable[[], datetime],
+        resend_interval: timedelta = _REGISTRATION_RESEND_INTERVAL,
     ) -> None:
         """Initialize registration dependencies."""
         self.accounts = accounts
@@ -243,6 +255,7 @@ class RegistrationService:
         self.otp = otp
         self.countries = countries
         self.clock = clock
+        self.resend_interval = resend_interval
 
     def register(
         self,
@@ -252,174 +265,146 @@ class RegistrationService:
         password: str,
         country_code: str,
         locale_code: str,
+        first_name: str | None = None,
+        last_name: str | None = None,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UUID:
         """Create a pending account and send an email verification OTP."""
-        country = self.countries.resolve_country(country_code)
-        if not self.countries.is_operation_enabled(
-            country.country_id,
-            "REGISTER",
-        ) or not self.countries.is_locale_enabled(
-            country.country_id,
-            locale_code,
-        ):
-            raise AccountValidationError(
-                "IAM_MARKET_UNAVAILABLE",
-                "Registration is unavailable in the selected market.",
-            )
+        self._require_registration_market(country_code, locale_code)
         try:
             normalized_email = normalize_email(email)
+            normalized_phone = normalize_phone_e164(phone_e164) if phone_e164 else None
         except IdentifierValidationError as exc:
             raise AccountValidationError(
                 "IAM_IDENTIFIER_INVALID",
                 "An account identifier is invalid.",
             ) from exc
-        password_hash = self.passwords.hash_password(password)
         existing = self.account_repository.get_by_email(
             normalized_email,
             for_update=True,
         )
+        password_hash = self.passwords.hash_password(password)
+        if existing is not None and existing.status != AccountStatus.PENDING:
+            return uuid4()
+        if normalized_phone:
+            owner = self.account_repository.get_by_phone(normalized_phone)
+            if owner is not None and (existing is None or owner.user_id != existing.user_id):
+                return uuid4()
+        now = self.clock()
         if existing is not None:
-            if existing.status != AccountStatus.PENDING:
-                raise AccountConflictError(
-                "IAM_EMAIL_ALREADY_REGISTERED",
-                "This email is already registered. Please log in.",
-                )
+            self._check_registration_timing(existing, now, sending=True)
             existing.password_hash = password_hash
-            self.account_repository.flush()
-            return self.otp.request(
-                user_id=existing.user_id,
-                destination=normalized_email,
-                channel=OtpChannel.EMAIL,
-                purpose=OtpPurpose.REGISTER,
-                locale_code=locale_code,
+            if existing.phone_e164 != normalized_phone:
+                existing.phone_verified_at = None
+            existing.phone_e164 = normalized_phone
+            existing.first_name, existing.last_name = first_name, last_name
+            account = existing
+        else:
+            account = self.accounts.create_pending_local_account(
+                email=normalized_email,
+                phone_e164=normalized_phone,
+                password_hash=password_hash,
+                first_name=first_name,
+                last_name=last_name,
             )
-        if phone_e164:
-            try:
-                normalized_phone = normalize_phone_e164(phone_e164)
-            except IdentifierValidationError as exc:
-                raise AccountValidationError(
-                    "IAM_IDENTIFIER_INVALID",
-                    "An account identifier is invalid.",
-                ) from exc
-            phone_owner = self.account_repository.get_by_phone(normalized_phone)
-            if phone_owner is not None:
-                if phone_owner.status != AccountStatus.PENDING:
-                    raise AccountConflictError(
-                    "IAM_PHONE_ALREADY_REGISTERED",
-                    "This phone number is already registered.",
-                    )
-                phone_owner.email = normalized_email
-                phone_owner.password_hash = password_hash
-                self.account_repository.flush()
-                return self.otp.request(
-                    user_id=phone_owner.user_id,
-                    destination=normalized_email,
-                    channel=OtpChannel.EMAIL,
-                    purpose=OtpPurpose.REGISTER,
-                    locale_code=locale_code,
-                )
-        account = self.accounts.create_pending_local_account(
-        email=normalized_email,
-        phone_e164=phone_e164,
-        password_hash=password_hash,
+        return self._send_registration_otp(account, normalized_email, locale_code, now, portal)
+
+    def _require_registration_market(self, country_code: str, locale_code: str) -> None:
+        try:
+            country = self.countries.resolve_country(country_code)
+            if self.countries.is_operation_enabled(
+                country.country_id, "REGISTER",
+            ) and self.countries.is_locale_enabled(country.country_id, locale_code):
+                return
+        except KeyError:
+            pass
+        raise AccountValidationError(
+            "IAM_MARKET_UNAVAILABLE",
+            "Registration is unavailable in the selected market.",
         )
-        return self.otp.request(
-            user_id=account.user_id,
-            destination=account.email or email,
-            channel=OtpChannel.EMAIL,
-            purpose=OtpPurpose.REGISTER,
-            locale_code=locale_code,
+
+    def _pending_registration(self, otp_id: UUID) -> tuple[UserAccount, str]:
+        user_id = self.otp.repository.get_user_id(otp_id)
+        account = None if user_id is None else self.account_repository.get_by_id(
+            user_id, for_update=True,
         )
+        if (account is None or account.status != AccountStatus.PENDING
+                or not account.email or account.registration_otp_id not in {None, otp_id}):
+            raise AccountValidationError(
+                "IAM_REGISTRATION_INVALID", "Registration challenge is unavailable.",
+            )
+        return account, account.email
+
+    def _send_registration_otp(
+        self, account: UserAccount, email: str, locale_code: str, now: datetime,
+        portal: AuthPortal,
+    ) -> UUID:
+        otp_id = self.otp.request(
+            user_id=account.user_id, destination=email, channel=OtpChannel.EMAIL,
+            purpose=portal.registration_purpose, locale_code=locale_code,
+        )
+        account.registration_otp_id = otp_id
+        account.registration_otp_sent_at = now
+        account.registration_locale_code = locale_code
+        self.account_repository.flush()
+        return otp_id
+
+    def _check_registration_timing(
+        self, account: UserAccount, now: datetime, *, sending: bool,
+    ) -> None:
+        locked_until = account.registration_otp_locked_until
+        if locked_until is not None:
+            if locked_until > now:
+                raise RateLimitExceeded(ceil((locked_until - now).total_seconds()))
+            account.registration_otp_locked_until = None
+            account.registration_otp_failures = 0
+        sent_at = account.registration_otp_sent_at
+        if sending and sent_at is not None:
+            remaining = (sent_at + self.resend_interval - now).total_seconds()
+            if remaining > 0:
+                raise RateLimitExceeded(ceil(remaining))
 
     def resend_registration_otp(
-        self,
-        challenge_id: UUID,
+        self, challenge_id: UUID, *, portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UUID:
-        """Resend an OTP for an existing pending registration."""
-        # This method will:
-        # 1. Retrieve the existing challenge.
-        # 2. Validate REGISTER purpose.
-        # 3. Find the associated pending account.
-        # 4. Request a new OTP.
-        # 5. Return the new challenge ID.
-
-        # Retrieve and lock the original challenge.
+        """Resend the current registration OTP after the cooldown."""
+        account, email = self._pending_registration(challenge_id)
         challenge = self.otp.repository.get_for_update(challenge_id)
-
-        # Validate the original registration challenge.
-        if (
-        challenge is None
-        or challenge.purpose != OtpPurpose.REGISTER
-        or challenge.channel != OtpChannel.EMAIL
-        or challenge.user_id is None
-        or challenge.verified_at is not None
-        or challenge.invalidated_at is not None
-    ):
-            raise AccountValidationError(
-            "IAM_REGISTRATION_INVALID",
-            "Registration challenge is unavailable.",
+        if (challenge is None or challenge.purpose != portal.registration_purpose
+                or challenge.channel != OtpChannel.EMAIL
+                or challenge.invalidated_at is not None or challenge.verified_at is not None
+                or challenge.destination_hash != self.otp.digests.digest("otp-destination", email)):
+            raise OtpError("Registration challenge is unavailable.")
+        now = self.clock()
+        self._check_registration_timing(account, now, sending=True)
+        return self._send_registration_otp(
+            account, email, account.registration_locale_code or "en", now, portal,
         )
 
-         # Retrieve and lock the associated account.
-        account = self.account_repository.get_by_id(
-        challenge.user_id,
-        for_update=True,
-    )
-
-       # Only pending accounts with an email can receive registration OTPs.
-        if (
-        account is None
-        or account.status != AccountStatus.PENDING
-        or not account.email
-    ):
-            raise AccountValidationError(
-            "IAM_REGISTRATION_INVALID",
-            "Registration challenge is unavailable.",
-        ) 
-
-         # Ensure the original challenge belongs to the account's current email.
-        expected_destination_hash = self.otp.digests.digest(
-        "otp-destination",
-        account.email,
-    )
-
-        if challenge.destination_hash != expected_destination_hash:
-            raise AccountValidationError(
-            "IAM_REGISTRATION_INVALID",
-            "Registration challenge is unavailable.",
-        )   
-
- # Create and deliver a completely new OTP.
-        return self.otp.request(
-        user_id=account.user_id,
-        destination=account.email,
-        channel=OtpChannel.EMAIL,
-        purpose=OtpPurpose.REGISTER,
-        locale_code="en",
-    )
-        raise NotImplementedError(
-            "Implement after confirming OtpRepository methods."
-        )
-
-    def verify_registration(self, otp_id: UUID, code: str) -> UserAccount:
+    def verify_registration(
+        self, otp_id: UUID, code: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount:
         """Verify registration email and activate an eligible account."""
-        challenge = self.otp.verify(otp_id, OtpPurpose.REGISTER, code)
-        if challenge.user_id is None:
-            raise AccountValidationError(
-                "IAM_REGISTRATION_INVALID",
-                "Registration challenge is unavailable.",
+        account, email = self._pending_registration(otp_id)
+        now = self.clock()
+        self._check_registration_timing(account, now, sending=False)
+        try:
+            self.otp.verify(
+                otp_id, portal.registration_purpose, code,
+                expected_user_id=account.user_id, expected_destination=email,
             )
-        account = self.account_repository.get_by_id(
-            challenge.user_id,
-            for_update=True,
-        )
-        if account is None or account.status != AccountStatus.PENDING:
-            raise AccountValidationError(
-                "IAM_REGISTRATION_INVALID",
-                "Registration challenge is unavailable.",
-            )
-        account.email_verified_at = self.clock()
+        except OtpCodeInvalidError:
+            account.registration_otp_failures = (account.registration_otp_failures or 0) + 1
+            if account.registration_otp_failures >= self.otp.max_attempts:
+                account.registration_otp_locked_until = now + _REGISTRATION_LOCK_INTERVAL
+            self.account_repository.flush()
+            raise
+        account.email_verified_at = now
         account.status = AccountStatus.ACTIVE
+        account.registration_otp_id = None
+        account.registration_otp_failures = 0
+        account.registration_otp_sent_at = None
+        account.registration_locale_code = None
         self.account_repository.flush()
         return account
 
@@ -464,11 +449,12 @@ class AuthenticationService:
     ) -> TokenPair:
         """Authenticate one identifier without revealing account existence."""
         if self.countries is not None and country_code is not None:
-            country = self.countries.resolve_country(country_code)
-            if not self.countries.is_operation_enabled(
-                country.country_id,
-                "LOGIN",
-            ):
+            try:
+                country = self.countries.resolve_country(country_code)
+                enabled = self.countries.is_operation_enabled(country.country_id, "LOGIN")
+            except KeyError:
+                enabled = False
+            if not enabled:
                 raise AccountValidationError(
                     "IAM_MARKET_UNAVAILABLE",
                     "Authentication is unavailable in the selected market.",
@@ -540,9 +526,10 @@ class AuthenticationService:
                 return self.account_repository.get_by_email(
                     normalize_email(identifier)
                 )
-            return self.account_repository.get_by_phone(
+            account = self.account_repository.get_by_phone(
                 normalize_phone_e164(identifier)
             )
+            return account if account and account.phone_verified_at is not None else None
         except IdentifierValidationError:
             return None
 
@@ -580,10 +567,14 @@ class PasswordRecoveryService:
         email: str,
         locale_code: str,
         country_code: str | None = None,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> UUID:
         """Request password recovery without exposing account existence."""
         if self.countries is not None and country_code is not None:
-            country = self.countries.resolve_country(country_code)
+            try:
+                country = self.countries.resolve_country(country_code)
+            except KeyError:
+                return new_uuid()
             if not self.countries.is_operation_enabled(
                 country.country_id,
                 "RESET_PASSWORD",
@@ -603,7 +594,7 @@ class PasswordRecoveryService:
             user_id=account.user_id,
             destination=normalized,
             channel=OtpChannel.EMAIL,
-            purpose=OtpPurpose.RESET,
+            purpose=portal.reset_purpose,
             locale_code=locale_code,
         )
 
@@ -613,9 +604,10 @@ class PasswordRecoveryService:
         otp_id: UUID,
         code: str,
         correlation_id: UUID,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> str:
         """Exchange a verified reset OTP for a one-time grant."""
-        challenge = self.otp.verify(otp_id, OtpPurpose.RESET, code)
+        challenge = self.otp.verify(otp_id, portal.reset_purpose, code)
         if challenge.user_id is None:
             raise AccountValidationError(
                 "AUTH_RESET_INVALID",
@@ -625,7 +617,7 @@ class PasswordRecoveryService:
             user_id=challenge.user_id,
             session_id=None,
             purpose=GrantPurpose.RESET_PASSWORD,
-            action_class="password.reset",
+            action_class=portal.reset_action,
             subject_hash=None,
             authentication_methods=["otp"],
             correlation_id=correlation_id,
@@ -638,6 +630,7 @@ class PasswordRecoveryService:
         raw_grant: str,
         new_password: str,
         locale_code: str,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
     ) -> None:
         """Consume a reset grant, change password, and revoke sessions."""
         grant = self.grants.consume(
@@ -645,7 +638,7 @@ class PasswordRecoveryService:
             user_id=None,
             session_id=None,
             purpose=GrantPurpose.RESET_PASSWORD,
-            action_class="password.reset",
+            action_class=portal.reset_action,
             subject_hash=None,
         )
         account = self.account_repository.get_by_id(

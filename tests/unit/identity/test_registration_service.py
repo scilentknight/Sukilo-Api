@@ -129,8 +129,8 @@ def test_pending_registration_overwrites_password_and_resends_otp() -> None:
     ]
 
 
-def test_pending_phone_registration_moves_to_the_new_email_and_sends_otp() -> None:
-    """Resend verification when an unfinished signup already owns the phone."""
+def test_pending_phone_registration_does_not_move_to_another_email() -> None:
+    """Prevent email-only verification from reassigning another pending identity."""
     now = datetime(2026, 10, 12, tzinfo=UTC)
     passwords = PasswordHasher()
     pending = UserAccount(
@@ -158,9 +158,9 @@ def test_pending_phone_registration_moves_to_the_new_email_and_sends_otp() -> No
         country_code="NP",
         locale_code="en",
     )
-    assert challenge_id == otp.challenge_id
-    assert pending.email == "student@example.com"
-    assert otp.requests[0]["destination"] == "student@example.com"
+    assert challenge_id != otp.challenge_id
+    assert pending.email == "old@example.com"
+    assert otp.requests == []
 
 
 def test_active_phone_conflict_does_not_send_otp() -> None:

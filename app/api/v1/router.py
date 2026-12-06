@@ -1,3 +1,5 @@
+"""Compose the public v1 API routers."""
+
 from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
@@ -6,6 +8,7 @@ from app.api.v1.endpoints import (
     auth,
     customers,
     health,
+    markets,
     products,
     search,
     vectors,
@@ -16,13 +19,16 @@ from app.api.v1.endpoints import (
     catalog_offers,
     catalog_taxonomy,
 )
+from app.core.api_routes import VALIDATION_RESPONSES
 
-api_router = APIRouter()
+api_router = APIRouter(responses=VALIDATION_RESPONSES)
 api_router.include_router(access.router)
 api_router.include_router(admin.router)
 api_router.include_router(auth.router)
+api_router.include_router(auth.vendor_auth_router)
 api_router.include_router(customers.router)
 api_router.include_router(health.router)
+api_router.include_router(markets.router)
 api_router.include_router(products.router)
 api_router.include_router(search.router)
 api_router.include_router(vectors.router)

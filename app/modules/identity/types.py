@@ -16,6 +16,8 @@ class AuthProvider(StrEnum):
     """Represent a linked authentication provider."""
 
     LOCAL = "LOCAL"
+    GOOGLE = "GOOGLE"
+    APPLE = "APPLE"
 
 
 class OtpChannel(StrEnum):
@@ -35,6 +37,30 @@ class OtpPurpose(StrEnum):
     VERIFY_PHONE = "VERIFY_PHONE"
     STEP_UP = "STEP_UP"
     DATA_EXPORT = "DATA_EXPORT"
+    VENDOR_REGISTER = "VENDOR_REGISTER"
+    VENDOR_RESET = "VENDOR_RESET"
+
+
+class AuthPortal(StrEnum):
+    """Distinguish customer and vendor credential workflows for one account."""
+
+    CUSTOMER = "customer"
+    VENDOR = "vendor"
+
+    @property
+    def registration_purpose(self) -> OtpPurpose:
+        """Return the persisted purpose for this portal's registration challenges."""
+        return OtpPurpose.VENDOR_REGISTER if self is AuthPortal.VENDOR else OtpPurpose.REGISTER
+
+    @property
+    def reset_purpose(self) -> OtpPurpose:
+        """Return the persisted purpose for this portal's recovery challenges."""
+        return OtpPurpose.VENDOR_RESET if self is AuthPortal.VENDOR else OtpPurpose.RESET
+
+    @property
+    def reset_action(self) -> str:
+        """Return the grant scope for this portal's password reset."""
+        return "vendor.password.reset" if self is AuthPortal.VENDOR else "password.reset"
 
 
 class GrantPurpose(StrEnum):

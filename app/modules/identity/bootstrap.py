@@ -24,9 +24,10 @@ from app.modules.identity.notifications import (
 )
 from app.modules.identity.ports import IdentityApplicationFactory, SecretResolver
 from app.modules.identity.rate_limits import InMemoryRateLimiter, RedisRateLimiter
+from app.modules.identity.social_tokens import SocialTokenVerifier
 from app.modules.identity.tokens import TokenService
 from app.ports.audit import AuditWriter, NoOpAuditWriter
-from app.ports.country import AddressPolicy, CountryReader, CountryReference
+from app.ports.country import AddressPolicy, CountryReference, CountrySource
 
 logger = logging.getLogger(__name__)
 
@@ -306,7 +307,7 @@ def build_identity_application_factory(
     settings: Settings,
     *,
     secrets: SecretResolver | None = None,
-    countries: CountryReader | None = None,
+    countries: CountrySource | None = None,
     notifications: NotificationSender | None = None,
     audit_writer: AuditWriter | None = None,
 ) -> IdentityApplicationFactory:
@@ -345,19 +346,27 @@ def build_identity_application_factory(
         otp_ttl=_seconds(settings.OTP_TTL_SECONDS),
         reset_ttl=_seconds(settings.PASSWORD_RESET_TTL_SECONDS),
         otp_max_attempts=settings.OTP_MAX_ATTEMPTS,
+        otp_resend_cooldown=_seconds(settings.OTP_RESEND_COOLDOWN_SECONDS),
         allow_noop_audit=allow_noop_audit,
+        social_verifier=SocialTokenVerifier(
+            google_client_id=settings.GOOGLE_OAUTH_CLIENT_ID,
+            apple_client_id=settings.APPLE_SERVICES_ID,
+        ),
     )
 
 
-def configure_identity(app: FastAPI, settings: Settings) -> None:
+def configure_identity(
+    app: FastAPI, settings: Settings, *, countries: CountrySource | None = None,
+) -> None:
     """Attach the identity application factory to FastAPI state.
 
     Args:
         app: FastAPI application instance.
         settings: Validated application settings.
+        countries: Optional country reader or request-scoped factory.
     """
     app.state.identity_application_factory = build_identity_application_factory(
-        settings
+        settings, countries=countries,
     )
     logger.info("Identity authentication stack initialized.")
 

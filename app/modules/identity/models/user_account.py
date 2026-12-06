@@ -57,8 +57,17 @@ class UserAccount(Base):
         default=uuid4,
     )
     email: Mapped[str | None] = mapped_column(CITEXT(), nullable=True)
+    first_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     phone_e164: Mapped[str | None] = mapped_column(String(24), nullable=True)
     password_hash: Mapped[str | None] = mapped_column(Text(), nullable=True)
+    registration_otp_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    registration_otp_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    registration_otp_locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    registration_otp_failures: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"),
+    )
+    registration_locale_code: Mapped[str | None] = mapped_column(String(32))
     email_verified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -116,6 +125,11 @@ class UserAccount(Base):
         back_populates="user",
         cascade="save-update, merge",
     )
+
+    @property
+    def full_name(self) -> str | None:
+        """Return the available name parts without inventing legacy data."""
+        return " ".join(part for part in (self.first_name, self.last_name) if part) or None
 
     def __repr__(self) -> str:
         """Return a representation that excludes credentials and PII."""

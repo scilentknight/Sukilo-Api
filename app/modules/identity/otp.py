@@ -30,6 +30,10 @@ class OtpRepositoryProtocol(Protocol):
         """Stage a challenge."""
         ...
 
+    def get_user_id(self, otp_id: UUID) -> UUID | None:
+        """Find a challenge owner without acquiring a row lock."""
+        ...
+
     def get_for_update(self, otp_id: UUID) -> OtpChallenge | None:
         """Lock and return a challenge."""
         ...
@@ -145,6 +149,7 @@ class OtpService:
         code: str,
         *,
         expected_user_id: UUID | None = None,
+        expected_destination: str | None = None,
     ) -> OtpChallenge:
         """Consume a valid OTP challenge exactly once.
 
@@ -154,6 +159,7 @@ class OtpService:
             code: Raw one-time code supplied by the user.
             expected_user_id: Owner the challenge must belong to. A mismatch
                 is rejected before any attempt or success is recorded.
+            expected_destination: Address the challenge must have been sent to.
 
         Returns:
             The verified challenge.
@@ -164,7 +170,9 @@ class OtpService:
         """
         challenge = self.repository.get_for_update(otp_id)
         now = self.clock()
-        if self.rate_limiter is not None:
+        if self.rate_limiter is not None and purpose not in {
+            OtpPurpose.REGISTER, OtpPurpose.VENDOR_REGISTER,
+        }:
             self._check_rate_limit(
                 f"otp:verify:challenge:{otp_id}",
                 RateLimitPolicy(limit=self.max_attempts, window=self.ttl),
@@ -172,6 +180,10 @@ class OtpService:
         if challenge is None or challenge.purpose != purpose:
             raise OtpError("OTP challenge is unavailable.")
         if expected_user_id is not None and challenge.user_id != expected_user_id:
+            raise OtpError("OTP challenge is unavailable.")
+        if expected_destination is not None and challenge.destination_hash != (
+            self.digests.digest("otp-destination", expected_destination)
+        ):
             raise OtpError("OTP challenge is unavailable.")
         if (
             challenge.verified_at is not None

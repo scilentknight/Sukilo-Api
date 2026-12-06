@@ -45,6 +45,12 @@ class VendorDocument(Base):
             "(verified_by IS NULL) = (verified_at IS NULL)",
             name="ck_vendor_document_verified_pair",
         ),
+        CheckConstraint(
+            "owner_id_kind IS NULL OR "
+            "(document_type = 'OWNER_ID' AND "
+            "owner_id_kind IN ('CITIZENSHIP_ID','PASSPORT','EMIRATES_ID'))",
+            name="ck_vendor_document_owner_id_kind",
+        ),
         Index("ix_vendor_document_country", "vendor_country_id", "document_type"),
         {"schema": "vendor"},
     )
@@ -72,6 +78,7 @@ class VendorDocument(Base):
         nullable=False,
     )
     document_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    owner_id_kind: Mapped[str | None] = mapped_column(String(24), nullable=True)
     storage_key: Mapped[str] = mapped_column(String(255), nullable=False)
     media_id: Mapped[UUID | None] = mapped_column(
         PG_UUID(as_uuid=True),

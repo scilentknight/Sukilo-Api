@@ -47,6 +47,10 @@ class VendorCountry(Base):
             f"verification_status IN ({_VERIFICATION_STATUSES})",
             name="ck_vendor_country_verification_status",
         ),
+        CheckConstraint(
+            "licensing_jurisdiction IN ('MAINLAND','FREE_ZONE')",
+            name="ck_vendor_country_licensing_jurisdiction",
+        ),
         Index("ix_vendor_country_country_status", "country_id", "onboarding_status"),
         {"schema": "vendor"},
     )
@@ -81,6 +85,12 @@ class VendorCountry(Base):
         nullable=True,
     )
     tax_registration_no: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    vat_registration_no: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    business_address: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    licensing_jurisdiction: Mapped[str | None] = mapped_column(String(16))
+    licensing_authority: Mapped[str | None] = mapped_column(String(160))
+    vat_registered: Mapped[bool | None] = mapped_column(Boolean())
+    onboarding_policy_version: Mapped[int | None] = mapped_column(Integer(), nullable=True)
     verification_status: Mapped[VerificationStatus] = mapped_column(
         Enum(
             VerificationStatus,

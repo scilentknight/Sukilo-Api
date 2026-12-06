@@ -45,6 +45,9 @@ class ProfileResponse(BaseModel):
 
     user_id: UUID
     status: AccountStatus
+    first_name: str | None
+    last_name: str | None
+    full_name: str | None
     email_masked: str | None
     phone_masked: str | None
     email_verified: bool
@@ -58,7 +61,9 @@ class ProfileResponse(BaseModel):
 class UpdateMeRequest(BaseModel):
     """Start one verified identifier replacement."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"example": {
+        "new_email": "newaddress@example.com", "country_code": "NP", "locale_code": "en-NP",
+    }})
     new_email: EmailStr | None = None
     new_phone_e164: str | None = Field(default=None, max_length=24)
     country_code: str = Field(min_length=2, max_length=2)
@@ -68,8 +73,14 @@ class UpdateMeRequest(BaseModel):
 class ConfirmIdentifierChangeRequest(BaseModel):
     """Confirm one identifier replacement with an opaque grant."""
 
-    model_config = ConfigDict(extra="forbid")
-    grant: str = Field(min_length=32, max_length=512)
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"example": {
+        "grant": "paste-the-full-grant-returned-by-otp-verify",
+        "new_email": "newaddress@example.com", "country_code": "NP", "locale_code": "en-NP",
+    }})
+    grant: str = Field(
+        min_length=32, max_length=512,
+        description="Copy the grant from verifying the candidate email or phone; it is not the OTP.",
+    )
     new_email: EmailStr | None = None
     new_phone_e164: str | None = Field(default=None, max_length=24)
     country_code: str | None = Field(default=None, min_length=2, max_length=2)

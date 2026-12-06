@@ -2,13 +2,15 @@
 
 from uuid import UUID
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.v1.endpoints.auth import get_identity_application, router
+from app.api.v1.endpoints.auth import get_identity_application, router, vendor_auth_router
 from app.core.database import get_db
-from app.modules.identity.otp import OtpCodeInvalidError
+from app.modules.identity.otp import OtpCodeInvalidError, OtpError
 from app.modules.identity.sessions import TokenPair
+from app.modules.identity.types import AuthPortal
 
 
 class DatabaseFake:
@@ -63,9 +65,9 @@ class ApplicationFake:
 class InvalidRegistrationFake:
     """Simulate a flushed invalid OTP attempt."""
 
-    def verify_registration(self, otp_id: UUID, code: str) -> None:
+    def verify_registration(self, otp_id: UUID, code: str, *, portal: str) -> None:
         """Reject an invalid OTP code after persistence."""
-        del otp_id, code
+        del otp_id, code, portal
         raise OtpCodeInvalidError("OTP code is invalid.")
 
 
@@ -75,12 +77,39 @@ class InvalidOtpApplicationFake(ApplicationFake):
     registration = InvalidRegistrationFake()
 
 
+class UnavailableOtpApplicationFake(ApplicationFake):
+    """Reject unavailable OTP challenges on each OTP flow."""
+
+    @property
+    def registration(self) -> "UnavailableOtpApplicationFake":
+        """Return the fake registration service."""
+        return self
+
+    @property
+    def recovery(self) -> "UnavailableOtpApplicationFake":
+        """Return the fake recovery service."""
+        return self
+
+    def verify_registration(self, otp_id: UUID, code: str, *, portal: AuthPortal) -> None:
+        """Reject an unavailable registration challenge."""
+        raise OtpError("Internal challenge status.")
+
+    def resend_registration_otp(self, challenge_id: UUID, *, portal: AuthPortal) -> UUID:
+        """Reject a resend with an unavailable challenge."""
+        raise OtpError("Internal challenge status.")
+
+    def verify(self, *, otp_id: UUID, code: str, correlation_id: UUID, portal: AuthPortal) -> str:
+        """Reject an unavailable recovery challenge."""
+        raise OtpError("Internal challenge status.")
+
+
 def _client(
     application: object | None = None,
     database: DatabaseFake | None = None,
 ) -> TestClient:
     app = FastAPI()
     app.include_router(router, prefix="/api/v1")
+    app.include_router(vendor_auth_router, prefix="/api/v1")
     app.dependency_overrides[get_db] = lambda: database or DatabaseFake()
     app.dependency_overrides[get_identity_application] = (
         lambda: application or ApplicationFake()
@@ -153,4 +182,28 @@ def test_invalid_otp_attempt_is_committed() -> None:
         },
     )
     assert response.status_code == 400
+    assert response.json() == {"detail": "Incorrect code. Enter the latest code you received."}
     assert database.events == ["commit"]
+
+
+@pytest.mark.parametrize("portal", ["auth", "vendor"])
+@pytest.mark.parametrize(("operation", "purpose", "hint"), [
+    ("verify", "REGISTER", "Request a new code in the same portal."),
+    ("verify", "RESET", "Request a new code from Forgot Password."),
+    ("resend", "REGISTER", "Use the latest challenge ID or restart registration."),
+])
+def test_unavailable_otp_provides_the_next_step(
+    portal: str, operation: str, purpose: str, hint: str,
+) -> None:
+    """Guide the caller without disclosing why the challenge was unavailable."""
+    database = DatabaseFake()
+    payload = {"challenge_id": str(UUID(int=9)), "purpose": purpose}
+    if operation == "verify":
+        payload["code"] = "000000"
+    response = _client(UnavailableOtpApplicationFake(), database).post(
+        f"/api/v1/{portal}/otp/{operation}", json=payload,
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"].endswith(hint)
+    assert "Internal challenge status" not in response.text
+    assert database.events == ["rollback"]

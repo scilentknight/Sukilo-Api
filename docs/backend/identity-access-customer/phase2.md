@@ -293,13 +293,18 @@ All auth errors use enumeration-safe messages and stable error codes.
 
 ### `POST /api/v1/auth/register`
 
-Input:
+See the [registration walkthrough](../registration-and-seller-onboarding.md)
+for the current customer and seller contracts, resend, and recovery examples.
+
+Input (replace the password placeholder before submitting):
 
 ```json
 {
+  "first_name": "Aayush",
+  "last_name": "Sharma",
   "email": "buyer@example.com",
   "phone_e164": null,
-  "password": "client-only plaintext",
+  "password": "<choose a password>",
   "country_code": "NP",
   "locale_code": "en-NP"
 }
@@ -308,7 +313,7 @@ Input:
 Response: `202 Accepted` with an opaque challenge ID and generic delivery
 message. Never return whether an active account already exists.
 
-Initial registration requires email and password. Phone is optional. Phone-only
+Initial registration requires first name, last name, email, and password. Phone is optional. Phone-only
 and passwordless registrations return a policy error until a future design
 defines their complete verification and recent-authentication lifecycle.
 

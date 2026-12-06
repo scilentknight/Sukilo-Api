@@ -6,16 +6,21 @@ from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
+    Body,
     Cookie,
     Depends,
     Header,
     HTTPException,
     Request,
     Response,
+    Security,
     status,
 )
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from app.core.api_routes import PrivateValidationRoute
 from app.core.auth_context import AuthContext
 from app.core.config import settings
 from app.core.database import get_db
@@ -30,6 +35,7 @@ from app.modules.identity.schemas import (
     ChallengeAcceptedResponse,
     LoginRequest,
     MessageResponse,
+    OTP_EXAMPLES,
     OtpRequest,
     OtpResendRequest,
     OtpVerifyRequest,
@@ -39,14 +45,91 @@ from app.modules.identity.schemas import (
     RegisterRequest,
     RevokeAllRequest,
     SessionResponse,
+    SocialAccessTokenResponse,
+    SocialChallengeResponse,
+    SocialLoginRequest,
     StepUpRequest,
+    VendorOtpVerifyRequest,
 )
 from app.modules.identity.service import AccountServiceError
 from app.modules.identity.sessions import SessionError, TokenPair
+from app.modules.identity.social_login import (
+    SocialEmailConflict,
+    SocialEmailUnverified,
+    SocialLoginCommand,
+    SocialLoginService,
+    SocialMarketUnavailable,
+)
+from app.modules.identity.social_tokens import (
+    SocialProvider,
+    SocialProviderUnavailable,
+    SocialTokenInvalid,
+)
 from app.modules.identity.tokens import TokenError
-from app.modules.identity.types import OtpPurpose
+from app.modules.identity.types import AuthPortal, OtpPurpose
 
-router = APIRouter(prefix="/auth", tags=["Authentication"])
+router = APIRouter(prefix="/auth", tags=["Customer authentication"], route_class=PrivateValidationRoute)
+vendor_auth_router = APIRouter(
+    prefix="/vendor", tags=["Vendor authentication"], route_class=PrivateValidationRoute,
+)
+_VENDOR_REFRESH_COOKIE = f"{settings.AUTH_COOKIE_NAME}_vendor"
+_VENDOR_CSRF_COOKIE = f"{settings.AUTH_CSRF_COOKIE_NAME}_vendor"
+_bearer_auth = HTTPBearer(
+    scheme_name="SukiloBearer", auto_error=False,
+    description="Paste only the access_token from login. Swagger adds the Bearer prefix.",
+)
+_WRONG_OTP = "Incorrect code. Enter the latest code you received."
+_REGISTRATION_OTP_UNAVAILABLE = (
+    "This verification request can't be used. Request a new code in the same portal."
+)
+_RECOVERY_OTP_UNAVAILABLE = "This reset code can't be used. Request a new code from Forgot Password."
+_RESEND_UNAVAILABLE = "Couldn't resend the code. Use the latest challenge ID or restart registration."
+_AUTH_RESPONSES = {
+    429: {
+        "description": "Wait for the number of seconds in `Retry-After` before trying again.",
+        "headers": {"Retry-After": {"schema": {"type": "integer"}, "description": "Seconds until retry."}},
+    },
+    503: {"description": "Authentication or email delivery is temporarily unavailable."},
+}
+_REGISTER_RESPONSES = {
+    **_AUTH_RESPONSES,
+    202: {"description": (
+        "Request accepted. This does not confirm that an account was created or an email was sent. "
+        "Use the challenge ID from the actual response. `dev_code` is only included when "
+        "an OTP is saved to the local development outbox."
+    )},
+    400: {"description": "Registration is unavailable for the selected country or locale."},
+}
+_LOGIN_RESPONSES = {
+    **_AUTH_RESPONSES,
+    400: {"description": "The selected market is unavailable. Check the market countries endpoint."},
+    401: {"description": "The credentials were not accepted. No account details are disclosed."},
+}
+_OTP_RESEND_RESPONSES = {
+    **_AUTH_RESPONSES,
+    400: {
+        "description": "The registration challenge cannot be used to resend a code.",
+        "content": {"application/json": {"example": {"detail": _RESEND_UNAVAILABLE}}},
+    },
+}
+_OTP_VERIFY_RESPONSES = {
+    **_AUTH_RESPONSES,
+    400: {
+        "description": "The code did not match or the challenge cannot be used.",
+        "content": {"application/json": {"examples": {
+            "incorrect_code": {"value": {"detail": _WRONG_OTP}},
+            "registration_challenge": {"value": {"detail": _REGISTRATION_OTP_UNAVAILABLE}},
+            "reset_challenge": {"value": {"detail": _RECOVERY_OTP_UNAVAILABLE}},
+        }}},
+    },
+    200: {
+        "description": "Registration activates the account. Reset verification returns a grant.",
+        "content": {"application/json": {"examples": {
+            "registered": {"value": {"verified": True, "grant": None}},
+            "password_reset": {"value": {"verified": True, "grant": "<one-time grant from this call>"}},
+        }}},
+    },
+}
 
 
 def get_identity_application(
@@ -65,14 +148,14 @@ def get_identity_application(
 
 def get_auth_context(
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
-    authorization: Annotated[str | None, Header()] = None,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer_auth)],
 ) -> AuthContext:
     """Validate a bearer token and return tenant-neutral identity context."""
-    if authorization is None or not authorization.startswith("Bearer "):
+    if credentials is None:
         raise _auth_error()
     try:
         return application.authenticate(
-            authorization.removeprefix("Bearer ").strip(),
+            credentials.credentials.strip(),
             uuid4(),
         )
     except (TokenError, SessionError) as exc:
@@ -92,26 +175,39 @@ def _accepted(challenge_id: UUID) -> ChallengeAcceptedResponse:
     response_model=ChallengeAcceptedResponse,
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
+    responses=_REGISTER_RESPONSES,
 )
 def register(
     payload: RegisterRequest,
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> ChallengeAcceptedResponse:
-    """Register a pending global account and request verification."""
+    """Create a pending customer account. Copy `challenge_id` into `/auth/otp/verify` with purpose `REGISTER`."""
+    return _register_account(payload, db, application, AuthPortal.CUSTOMER)
+
+
+@vendor_auth_router.post(
+    "/register", response_model=ChallengeAcceptedResponse, response_model_exclude_none=True,
+    status_code=status.HTTP_202_ACCEPTED, responses=_REGISTER_RESPONSES,
+)
+def register_vendor(
+    payload: RegisterRequest,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> ChallengeAcceptedResponse:
+    """Start seller signup. Verify via `/vendor/otp/verify` before applying to sell. Existing users can log in directly."""
+    return _register_account(payload, db, application, AuthPortal.VENDOR)
+
+
+def _register_account(
+    payload: RegisterRequest, db: Session, application: IdentityApplication, portal: AuthPortal,
+) -> ChallengeAcceptedResponse:
     clear_development_code()
-    
-    # DEBUG: Check incoming registration data
-    print("\n========== REGISTRATION REQUEST ==========")
-    print("Identifier:", payload.email)
-    print("Device ID:", payload.phone_e164)
-    print("Country Code:", payload.country_code)
-    print("Locale Code:", payload.locale_code)
-    print("Password Received:", bool(payload.password))
-    print("Password Length:", len(payload.password))
-    print("===================================\n")
     try:
-        challenge_id = application.registration.register(**payload.model_dump())
+        challenge_id = application.registration.register(
+            portal=portal,
+            **payload.model_dump(exclude={"password_confirmation"}),
+        )
         db.commit()
         return _accepted(challenge_id)
     except RateLimitExceeded as exc:
@@ -121,6 +217,8 @@ def register(
     except (AccountServiceError, PasswordPolicyError) as exc:
         db.rollback()
         clear_development_code()
+        if isinstance(exc, AccountServiceError) and exc.code == "IAM_MARKET_UNAVAILABLE":
+            raise _request_error("Registration is unavailable for this country or locale.") from exc
         raise _request_error(str(exc)) from exc
     except RuntimeError as exc:
         db.rollback()
@@ -145,33 +243,17 @@ def request_otp(
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> ChallengeAcceptedResponse:
     """Request an enumeration-safe recovery OTP."""
-    if payload.purpose != OtpPurpose.RESET:
-        raise _request_error("This OTP purpose is not externally enabled.")
-    clear_development_code()
-    # DEBUG: Check incoming OTP data
-    print("\n========== OTP REQUEST ==========")
-    print("Identifier:", payload.identifier)
-    print("Purpose:", payload.purpose)
-    print("Local Code:", payload.locale_code)
-    print("Country Code:", payload.country_code)
-    print("===================================\n")
-    try:
-        challenge_id = application.recovery.request(
-            email=payload.identifier,
-            locale_code=payload.locale_code,
-            country_code=payload.country_code,
-        )
-        db.commit()
-        return _accepted(challenge_id)
-    except RateLimitExceeded as exc:
-        db.rollback()
-        clear_development_code()
-        raise _rate_limit_error(exc) from exc
+    return _request_recovery(
+        payload.identifier, payload.country_code, payload.locale_code,
+        db, application, AuthPortal.CUSTOMER,
+    )
 
-@router.post("/otp/resend",
+@router.post(
+    "/otp/resend",
     response_model=ChallengeAcceptedResponse,
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
+    responses=_OTP_RESEND_RESPONSES,
 )
 def resend_registration_otp(
     payload: OtpResendRequest,
@@ -181,61 +263,88 @@ def resend_registration_otp(
         Depends(get_identity_application),
     ],
 ) -> ChallengeAcceptedResponse:
-    """Resend an OTP for a pending registration."""
+    """Resend a customer registration OTP; use the new ID and code returned in the 202 response."""
+    return _resend_otp(payload, db, application, AuthPortal.CUSTOMER)
+
+
+@vendor_auth_router.post(
+    "/otp/resend", response_model=ChallengeAcceptedResponse, response_model_exclude_none=True,
+    status_code=status.HTTP_202_ACCEPTED, responses=_OTP_RESEND_RESPONSES,
+)
+def resend_vendor_registration_otp(
+    payload: OtpResendRequest,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> ChallengeAcceptedResponse:
+    """Resend a vendor registration OTP; use the new ID and code in `/vendor/otp/verify`."""
+    return _resend_otp(payload, db, application, AuthPortal.VENDOR)
+
+
+def _resend_otp(
+    payload: OtpResendRequest, db: Session, application: IdentityApplication, portal: AuthPortal,
+) -> ChallengeAcceptedResponse:
     clear_development_code()
-
-    if payload.purpose != OtpPurpose.REGISTER:
-        raise _request_error("This OTP purpose is unavailable.")
-
     try:
         challenge_id = application.registration.resend_registration_otp(
-            payload.challenge_id
+            payload.challenge_id, portal=portal,
         )
         db.commit()
         return _accepted(challenge_id)
-
     except RateLimitExceeded as exc:
         db.rollback()
         clear_development_code()
         raise _rate_limit_error(exc) from exc
-
     except (OtpError, AccountServiceError) as exc:
         db.rollback()
         clear_development_code()
-        raise _request_error(str(exc)) from exc
-
+        raise _request_error(_RESEND_UNAVAILABLE) from exc
     except RuntimeError as exc:
         db.rollback()
         clear_development_code()
-
         if str(exc) != "Email delivery failed.":
             raise
-
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Email delivery failed. Try again.",
         ) from exc
 
-@router.post("/otp/verify", response_model=OtpVerifyResponse)
+
+@router.post(
+    "/otp/verify", response_model=OtpVerifyResponse,
+    responses={**_OTP_VERIFY_RESPONSES, 401: {"description": "Authorize first for protected OTP purposes."}},
+    openapi_extra={"security": [{}]},
+)
 def verify_otp(
-    payload: OtpVerifyRequest,
+    payload: Annotated[OtpVerifyRequest, Body(openapi_examples=OTP_EXAMPLES)],
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
-    authorization: Annotated[str | None, Header()] = None,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer_auth)],
 ) -> OtpVerifyResponse:
-    """Verify registration, reset, step-up, or candidate identifier OTPs."""
-    # DEBUG: Verify OTP data
-    print("\n========== OTP VERIFY ==========")
-    print("OTP Code:", payload.code)
-    print("Challenge Id:", payload.challenge_id)
-    print("Purpose:", payload.purpose)
-    print("Action Class:", payload.action_class)
-    print("OTP Received:", bool(payload.code))
-    print("OTP Length:", len(payload.code))
-    print("Authorization Received:", bool(authorization))
-    print("===================================\n")
+    """Verify a customer OTP. `REGISTER` activates the account; `RESET` returns a grant. Authorize for account actions such as step-up or identifier change."""
+    return _verify_code(payload, db, application, credentials, AuthPortal.CUSTOMER)
+
+
+@vendor_auth_router.post("/otp/verify", response_model=OtpVerifyResponse, responses=_OTP_VERIFY_RESPONSES)
+def verify_vendor_otp(
+    payload: Annotated[VendorOtpVerifyRequest, Body(openapi_examples=OTP_EXAMPLES)],
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> OtpVerifyResponse:
+    """Verify a vendor code. `REGISTER` activates the identity; `RESET` returns a grant for `/vendor/password/reset`."""
+    return _verify_code(payload, db, application, None, AuthPortal.VENDOR)
+
+
+def _verify_code(
+    payload: OtpVerifyRequest | VendorOtpVerifyRequest,
+    db: Session,
+    application: IdentityApplication,
+    credentials: HTTPAuthorizationCredentials | None,
+    portal: AuthPortal,
+) -> OtpVerifyResponse:
     try:
-        grant = _verify_otp_by_purpose(payload, application, authorization)
+        grant = _verify_otp_by_purpose(
+            payload, application, credentials.credentials if credentials else None, portal,
+        )
         db.commit()
         return OtpVerifyResponse(grant=grant)
     except RateLimitExceeded as exc:
@@ -243,13 +352,20 @@ def verify_otp(
         raise _rate_limit_error(exc) from exc
     except OtpCodeInvalidError as exc:
         db.commit()
-        raise _request_error(str(exc)) from exc
-    except (OtpError, TokenError, SessionError, AccountServiceError) as exc:
+        raise _request_error(_WRONG_OTP) from exc
+    except (TokenError, SessionError) as exc:
         db.rollback()
+        raise _auth_error() from exc
+    except (OtpError, AccountServiceError) as exc:
+        db.rollback()
+        if payload.purpose == OtpPurpose.REGISTER:
+            raise _request_error(_REGISTRATION_OTP_UNAVAILABLE) from exc
+        if payload.purpose == OtpPurpose.RESET:
+            raise _request_error(_RECOVERY_OTP_UNAVAILABLE) from exc
         raise _request_error(str(exc)) from exc
 
 
-@router.post("/login", response_model=AccessTokenResponse)
+@router.post("/login", response_model=AccessTokenResponse, responses=_LOGIN_RESPONSES)
 def login(
     payload: LoginRequest,
     request: Request,
@@ -257,16 +373,112 @@ def login(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> AccessTokenResponse:
-    """Authenticate a global account and establish a browser session."""
-    # DEBUG: Check incoming login data
-    print("\n========== LOGIN REQUEST ==========")
-    print("Identifier:", payload.identifier)
-    print("Country Code:", payload.country_code)
-    print("Device ID:", payload.device_id)
-    print("Device Name:", payload.device_name)
-    print("Password Received:", bool(payload.password))
-    print("Password Length:", len(payload.password))
-    print("===================================\n")
+    """Sign in to the customer portal. Copy `access_token` into Swagger's Authorize dialog."""
+    return _login(payload, request, response, db, application, AuthPortal.CUSTOMER)
+
+
+@router.post(
+    "/social/{provider}/challenge", response_model=SocialChallengeResponse,
+    summary="Start Google or Apple sign-in", responses=_AUTH_RESPONSES,
+)
+def start_social_login(
+    provider: SocialProvider,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> SocialChallengeResponse:
+    """Return a nonce for the provider SDK and a challenge token for Sukilo."""
+    host = request.client.host if request.client else ""
+    try:
+        challenge = _social(application).start(provider, application.digests.digest("ip-address", host))
+        db.commit()
+    except RateLimitExceeded as exc:
+        raise _rate_limit_error(exc) from exc
+    except SocialProviderUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    response.headers["Cache-Control"] = "no-store"
+    return SocialChallengeResponse.model_validate(challenge)
+
+
+@router.post(
+    "/social/{provider}/login", response_model=SocialAccessTokenResponse,
+    summary="Sign up or sign in with Google or Apple",
+    responses={
+        **_AUTH_RESPONSES,
+        400: {"description": "Login or signup is not enabled for the selected market or locale."},
+        401: {"description": "The ID token or one-time challenge was not accepted."},
+        409: {"description": "Sign in using the method already associated with this email."},
+    },
+)
+def social_login(
+    provider: SocialProvider,
+    payload: SocialLoginRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> SocialAccessTokenResponse:
+    """Exchange the provider ID token and matching challenge for a customer session."""
+    host = request.client.host if request.client else ""
+    command = SocialLoginCommand(
+        provider=provider, **payload.model_dump(),
+        ip_hash=application.digests.digest("ip-address", host),
+        user_agent_hash=application.digests.digest("user-agent", request.headers.get("user-agent", "")),
+    )
+    try:
+        pair, is_new = _social(application).login(command)
+        db.commit()
+    except RateLimitExceeded as exc:
+        db.rollback()
+        raise _rate_limit_error(exc) from exc
+    except (
+        SocialMarketUnavailable, SocialProviderUnavailable, SocialTokenInvalid,
+        SocialEmailConflict, SocialEmailUnverified,
+    ) as exc:
+        db.rollback()
+        raise _social_error(exc) from exc
+    response.headers["Cache-Control"] = "no-store"
+    return SocialAccessTokenResponse(
+        access_token=pair.access_token, is_new_account=is_new,
+        csrf_token=_set_session_cookies(response, pair, AuthPortal.CUSTOMER),
+    )
+
+
+def _social(application: IdentityApplication) -> SocialLoginService:
+    if application.social is None:
+        raise SocialProviderUnavailable("This sign-in provider is not configured.")
+    return application.social
+
+
+def _social_error(error: Exception) -> HTTPException:
+    if isinstance(error, SocialProviderUnavailable):
+        return HTTPException(status_code=503, detail=str(error))
+    if isinstance(error, SocialMarketUnavailable):
+        return _request_error("Sign-in or registration is unavailable for this market or locale.")
+    if isinstance(error, SocialEmailConflict):
+        return HTTPException(status_code=409, detail="Use your existing Sukilo sign-in method.")
+    if isinstance(error, SocialEmailUnverified):
+        return HTTPException(status_code=422, detail="Use a provider account with a verified email, or sign up by email.")
+    return HTTPException(status_code=401, detail="Sign-in could not be verified. Start a new sign-in attempt.")
+
+
+@vendor_auth_router.post("/login", response_model=AccessTokenResponse, responses=_LOGIN_RESPONSES)
+def login_vendor(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> AccessTokenResponse:
+    """Sign in to the vendor portal. Existing Sukilo credentials work; seller permissions still require approval."""
+    return _login(payload, request, response, db, application, AuthPortal.VENDOR)
+
+
+def _login(
+    payload: LoginRequest, request: Request, response: Response,
+    db: Session, application: IdentityApplication, portal: AuthPortal,
+) -> AccessTokenResponse:
     try:
         client_host = request.client.host if request.client is not None else ""
         user_agent = request.headers.get("user-agent", "")
@@ -283,7 +495,7 @@ def login(
             ),
         )
         db.commit()
-        csrf_token = _set_session_cookies(response, pair)
+        csrf_token = _set_session_cookies(response, pair, portal)
         return AccessTokenResponse(
             access_token=pair.access_token,
             csrf_token=csrf_token,
@@ -293,6 +505,8 @@ def login(
         raise _rate_limit_error(exc) from exc
     except AccountServiceError as exc:
         db.rollback()
+        if exc.code == "IAM_MARKET_UNAVAILABLE":
+            raise _request_error("Select an active country code from GET /api/v1/market/countries.") from exc
         raise _auth_error() from exc
 
 
@@ -301,25 +515,44 @@ def login(
     response_model=ChallengeAcceptedResponse,
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
+    responses=_AUTH_RESPONSES,
 )
 def forgot_password(
     payload: PasswordForgotRequest,
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> ChallengeAcceptedResponse:
-    """Request password recovery without revealing account existence."""
+    """Request a customer recovery code. Use `/auth/otp/verify` with purpose `RESET`; an unknown email also returns 202."""
+    return _request_recovery(
+        str(payload.email), payload.country_code, payload.locale_code,
+        db, application, AuthPortal.CUSTOMER,
+    )
+
+
+@vendor_auth_router.post(
+    "/password/forgot", response_model=ChallengeAcceptedResponse, response_model_exclude_none=True,
+    status_code=status.HTTP_202_ACCEPTED, responses=_AUTH_RESPONSES,
+)
+def forgot_vendor_password(
+    payload: PasswordForgotRequest,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> ChallengeAcceptedResponse:
+    """Request a vendor recovery code. Copy `challenge_id` into `/vendor/otp/verify` with purpose `RESET`."""
+    return _request_recovery(
+        str(payload.email), payload.country_code, payload.locale_code,
+        db, application, AuthPortal.VENDOR,
+    )
+
+
+def _request_recovery(
+    email: str, country_code: str, locale_code: str,
+    db: Session, application: IdentityApplication, portal: AuthPortal,
+) -> ChallengeAcceptedResponse:
     clear_development_code()
-    # DEBUG: Check incoming password recovery data
-    print("\n========== PASSWORD FORGOT REQUEST ==========")
-    print("Email:", str(payload.email))
-    print("Locale Code:", payload.locale_code)
-    print("Country Code:", payload.country_code)
-    print("===================================\n")
     try:
         challenge_id = application.recovery.request(
-            email=str(payload.email),
-            locale_code=payload.locale_code,
-            country_code=payload.country_code,
+            email=email, locale_code=locale_code, country_code=country_code, portal=portal,
         )
         db.commit()
         return _accepted(challenge_id)
@@ -327,33 +560,56 @@ def forgot_password(
         db.rollback()
         clear_development_code()
         raise _rate_limit_error(exc) from exc
+    except RuntimeError as exc:
+        db.rollback()
+        clear_development_code()
+        if str(exc) != "Email delivery failed.":
+            raise
+        raise HTTPException(status_code=503, detail="Email delivery failed. Try again.") from exc
 
 
-@router.post("/password/reset", response_model=MessageResponse)
+_RESET_RESPONSES = {
+    400: {"description": "Use a fresh RESET grant from the matching portal's OTP verification."},
+}
+
+
+@router.post("/password/reset", response_model=MessageResponse, responses=_RESET_RESPONSES)
 def reset_password(
     payload: PasswordResetRequest,
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> MessageResponse:
-    """Consume a one-time grant and replace the account password."""
-    # DEBUG: Check incoming password reset data
-    print("\n========== PASSWORD RESET REQUEST ==========")
-    print("Grant Received:", bool(payload.grant))
-    print("New Password Received:", bool(payload.new_password))
-    print("New Password Length:", len(payload.new_password))
-    print("Locale Code:", payload.locale_code)
-    print("===================================\n")
+    """Reset the shared account password using the grant from `/auth/otp/verify`. Sign in again afterward."""
+    return _reset_password(payload, db, application, AuthPortal.CUSTOMER)
+
+
+@vendor_auth_router.post("/password/reset", response_model=MessageResponse, responses=_RESET_RESPONSES)
+def reset_vendor_password(
+    payload: PasswordResetRequest,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+) -> MessageResponse:
+    """Reset the shared account password using the grant from `/vendor/otp/verify`. Sign in again afterward."""
+    return _reset_password(payload, db, application, AuthPortal.VENDOR)
+
+
+def _reset_password(
+    payload: PasswordResetRequest, db: Session, application: IdentityApplication, portal: AuthPortal,
+) -> MessageResponse:
     try:
         application.recovery.reset(
             raw_grant=payload.grant,
             new_password=payload.new_password,
             locale_code=payload.locale_code,
+            portal=portal,
         )
         db.commit()
         return MessageResponse(message="Password was reset.")
     except (AuthGrantError, AccountServiceError, PasswordPolicyError) as exc:
         db.rollback()
-        raise _request_error("Password reset is unavailable.") from exc
+        raise _request_error(
+            "This reset grant is unavailable. Verify a new recovery code in the same portal and copy its grant.",
+        ) from exc
 
 
 @router.post(
@@ -370,14 +626,6 @@ def request_step_up(
 ) -> ChallengeAcceptedResponse:
     """Request session-bound step-up authentication."""
     clear_development_code()
-    # DEBUG: Check incoming step-up request data
-    print("\n========== STEP-UP REQUEST ==========")
-    print("User ID:", context.user_id)
-    print("Session ID:", context.session_id)
-    print("Password Received:", bool(payload.password))
-    print("Password Length:", len(payload.password))
-    print("Locale Code:", payload.locale_code)
-    print("===================================\n")
     try:
         challenge_id = application.request_step_up(
             context=context,
@@ -408,30 +656,52 @@ def refresh_token(
         Cookie(alias=settings.AUTH_CSRF_COOKIE_NAME),
     ] = None,
     csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
-) -> AccessTokenResponse:
+) -> AccessTokenResponse | JSONResponse:
     """Rotate a cookie refresh token under origin and CSRF checks."""
+    return _refresh(
+        request, response, db, application, refresh_token, csrf_cookie, csrf_header, AuthPortal.CUSTOMER,
+    )
+
+
+@vendor_auth_router.post("/token/refresh", response_model=AccessTokenResponse)
+def refresh_vendor_token(
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+    refresh_token: Annotated[str | None, Cookie(alias=_VENDOR_REFRESH_COOKIE)] = None,
+    csrf_cookie: Annotated[str | None, Cookie(alias=_VENDOR_CSRF_COOKIE)] = None,
+    csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+) -> AccessTokenResponse | JSONResponse:
+    """Refresh the vendor browser session using the vendor cookies and X-CSRF-Token."""
+    return _refresh(
+        request, response, db, application, refresh_token, csrf_cookie, csrf_header, AuthPortal.VENDOR,
+    )
+
+
+def _refresh(
+    request: Request, response: Response, db: Session, application: IdentityApplication,
+    refresh_token: str | None, csrf_cookie: str | None, csrf_header: str | None, portal: AuthPortal,
+) -> AccessTokenResponse | JSONResponse:
     _require_cookie_csrf(request, csrf_cookie, csrf_header)
     if refresh_token is None:
         raise _auth_error()
-    # DEBUG: Check incoming token refresh data
-    print("\n========== TOKEN REFRESH ==========")
-    print("Refresh Cookie Received:", bool(refresh_token))
-    print("CSRF Cookie Received:", bool(csrf_cookie))
-    print("CSRF Header Received:", bool(csrf_header))
-    print("Origin:", request.headers.get("origin"))
-    print("===================================\n")
     try:
         pair = application.sessions.rotate(refresh_token)
         db.commit()
-        csrf_token = _set_session_cookies(response, pair)
+        csrf_token = _set_session_cookies(response, pair, portal)
         return AccessTokenResponse(
             access_token=pair.access_token,
             csrf_token=csrf_token,
         )
-    except SessionError as exc:
+    except SessionError:
         db.commit()
-        _clear_session_cookies(response)
-        raise _auth_error() from exc
+        denied = _auth_error()
+        error = JSONResponse(
+            status_code=denied.status_code, content={"detail": denied.detail}, headers=denied.headers,
+        )
+        _clear_session_cookies(error, portal)
+        return error
 
 
 @router.post("/logout", response_model=MessageResponse)
@@ -448,18 +718,36 @@ def logout(
     csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
 ) -> MessageResponse:
     """Revoke the current cookie session and clear browser credentials."""
+    return _logout(
+        request, response, db, application, refresh_token, csrf_cookie, csrf_header, AuthPortal.CUSTOMER,
+    )
+
+
+@vendor_auth_router.post("/logout", response_model=MessageResponse)
+def logout_vendor(
+    request: Request,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[IdentityApplication, Depends(get_identity_application)],
+    refresh_token: Annotated[str | None, Cookie(alias=_VENDOR_REFRESH_COOKIE)] = None,
+    csrf_cookie: Annotated[str | None, Cookie(alias=_VENDOR_CSRF_COOKIE)] = None,
+    csrf_header: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+) -> MessageResponse:
+    """Sign out only the current vendor browser session."""
+    return _logout(
+        request, response, db, application, refresh_token, csrf_cookie, csrf_header, AuthPortal.VENDOR,
+    )
+
+
+def _logout(
+    request: Request, response: Response, db: Session, application: IdentityApplication,
+    refresh_token: str | None, csrf_cookie: str | None, csrf_header: str | None, portal: AuthPortal,
+) -> MessageResponse:
     _require_cookie_csrf(request, csrf_cookie, csrf_header)
-    # DEBUG: Check incoming logout data
-    print("\n========== LOGOUT REQUEST ==========")
-    print("Refresh Cookie Received:", bool(refresh_token))
-    print("CSRF Cookie Received:", bool(csrf_cookie))
-    print("CSRF Header Received:", bool(csrf_header))
-    print("Origin:", request.headers.get("origin"))
-    print("===================================\n")
     if refresh_token is not None:
         application.sessions.revoke_by_refresh_token(refresh_token)
     db.commit()
-    _clear_session_cookies(response)
+    _clear_session_cookies(response, portal)
     return MessageResponse(message="Signed out.")
 
 
@@ -516,19 +804,22 @@ def revoke_all_sessions(
     )
     db.commit()
     if not payload.keep_current:
-        _clear_session_cookies(response)
+        _clear_session_cookies(response, AuthPortal.CUSTOMER)
+        _clear_session_cookies(response, AuthPortal.VENDOR)
     return MessageResponse(message="Sessions revoked.")
 
 
 def _verify_otp_by_purpose(
-    payload: OtpVerifyRequest,
+    payload: OtpVerifyRequest | VendorOtpVerifyRequest,
     application: IdentityApplication,
-    authorization: str | None,
+    access_token: str | None,
+    portal: AuthPortal,
 ) -> str | None:
     if payload.purpose == OtpPurpose.REGISTER:
         application.registration.verify_registration(
             payload.challenge_id,
             payload.code,
+            portal=portal,
         )
         return None
     if payload.purpose == OtpPurpose.RESET:
@@ -536,12 +827,17 @@ def _verify_otp_by_purpose(
             otp_id=payload.challenge_id,
             code=payload.code,
             correlation_id=uuid4(),
+            portal=portal,
         )
+    if not isinstance(payload, OtpVerifyRequest) or payload.purpose == OtpPurpose.LOGIN:
+        raise OtpError("OTP purpose is unavailable.")
+    if access_token is None:
+        raise TokenError("Authorization is required for this OTP purpose.")
     if payload.purpose == OtpPurpose.STEP_UP:
-        if authorization is None or payload.action_class is None:
-            raise TokenError("Step-up authentication is unavailable.")
+        if payload.action_class is None:
+            raise OtpError("Provide the action_class sent when requesting the step-up code.")
         context = application.authenticate(
-            authorization.removeprefix("Bearer ").strip(),
+            access_token,
             uuid4(),
         )
         return application.verify_step_up(
@@ -551,47 +847,50 @@ def _verify_otp_by_purpose(
             action_class=payload.action_class,
         )
     if payload.purpose == OtpPurpose.DATA_EXPORT:
-        if authorization is None:
-            raise TokenError("Data export verification is unavailable.")
         return application.verify_data_export(
             context=application.authenticate(
-                authorization.removeprefix("Bearer ").strip(),
+                access_token,
                 uuid4(),
             ),
             otp_id=payload.challenge_id,
             code=payload.code,
         )
     if payload.purpose in {OtpPurpose.VERIFY_EMAIL, OtpPurpose.VERIFY_PHONE}:
-        if authorization is None:
-            raise TokenError("Identifier verification is unavailable.")
         return application.verify_identifier_change(
             context=application.authenticate(
-                authorization.removeprefix("Bearer ").strip(),
+                access_token,
                 uuid4(),
             ),
             otp_id=payload.challenge_id,
             code=payload.code,
-            purpose=payload.purpose,
+            purpose=OtpPurpose(payload.purpose),
         )
     raise OtpError("OTP purpose is unavailable.")
 
 
-def _set_session_cookies(response: Response, pair: TokenPair) -> str:
+def _cookie_scope(portal: AuthPortal) -> tuple[str, str, str]:
+    if portal == AuthPortal.VENDOR:
+        return _VENDOR_REFRESH_COOKIE, _VENDOR_CSRF_COOKIE, "/api/v1/vendor"
+    return settings.AUTH_COOKIE_NAME, settings.AUTH_CSRF_COOKIE_NAME, "/api/v1/auth"
+
+
+def _set_session_cookies(response: Response, pair: TokenPair, portal: AuthPortal) -> str:
     csrf_token = secrets.token_urlsafe(32)
+    refresh_name, csrf_name, path = _cookie_scope(portal)
     common = {
         "secure": settings.AUTH_COOKIE_SECURE,
         "samesite": settings.AUTH_COOKIE_SAMESITE,
-        "path": "/api/v1/auth",
+        "path": path,
         "max_age": settings.REFRESH_TOKEN_TTL_SECONDS,
     }
     response.set_cookie(
-        settings.AUTH_COOKIE_NAME,
+        refresh_name,
         pair.refresh_token,
         httponly=True,
         **common,
     )
     response.set_cookie(
-        settings.AUTH_CSRF_COOKIE_NAME,
+        csrf_name,
         csrf_token,
         httponly=False,
         **common,
@@ -599,9 +898,10 @@ def _set_session_cookies(response: Response, pair: TokenPair) -> str:
     return csrf_token
 
 
-def _clear_session_cookies(response: Response) -> None:
-    response.delete_cookie(settings.AUTH_COOKIE_NAME, path="/api/v1/auth")
-    response.delete_cookie(settings.AUTH_CSRF_COOKIE_NAME, path="/api/v1/auth")
+def _clear_session_cookies(response: Response, portal: AuthPortal) -> None:
+    refresh_name, csrf_name, path = _cookie_scope(portal)
+    response.delete_cookie(refresh_name, path=path)
+    response.delete_cookie(csrf_name, path=path)
 
 
 def _require_cookie_csrf(
@@ -623,7 +923,8 @@ def _require_cookie_csrf(
 def _auth_error() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Authentication credentials are invalid.",
+        detail="Authentication failed. Check your credentials or sign in again.",
+        headers={"WWW-Authenticate": "Bearer"},
     )
 
 

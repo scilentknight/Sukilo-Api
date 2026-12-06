@@ -55,12 +55,12 @@ class Consume:
 
 @pytest.fixture(scope="module")
 def offer_database_url() -> Iterator[str]:
-    """Upgrade an empty database through the offer permission seed."""
+    """Upgrade an empty database to the runtime offer schema."""
     database_url = _create_temporary_database()
     if database_url is None:
         pytest.skip("Configured PostgreSQL database is unavailable.")
     try:
-        _alembic(database_url, "upgrade", "20261028_0041")
+        _alembic(database_url, "upgrade", "head")
         yield database_url
     finally:
         _drop_database(database_url)

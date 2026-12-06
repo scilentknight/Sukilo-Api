@@ -31,6 +31,14 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def include_name(
+    name: str | None, type_: str, parent_names: dict[str, str | None],
+) -> bool:
+    """Keep SQL-managed market tables out of ORM autogeneration."""
+    del parent_names
+    return type_ != "schema" or name != "market"
+
+
 # other values from the config, defined by the needs of env.py,
 # can be acquired:
 # my_important_option = config.get_main_option("my_important_option")
@@ -56,6 +64,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         include_schemas=True,
+        include_name=include_name,
         compare_server_default=True,
     )
     with context.begin_transaction():
@@ -79,6 +88,7 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             include_schemas=True,
+            include_name=include_name,
             compare_server_default=True,
         )
         with context.begin_transaction():

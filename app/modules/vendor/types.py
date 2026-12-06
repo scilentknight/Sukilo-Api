@@ -56,6 +56,21 @@ class DocumentType(StrEnum):
     BRAND_AUTH = "BRAND_AUTH"
 
 
+class OwnerIdKind(StrEnum):
+    """Distinguish the identification supplied in an owner document."""
+
+    CITIZENSHIP_ID = "CITIZENSHIP_ID"
+    PASSPORT = "PASSPORT"
+    EMIRATES_ID = "EMIRATES_ID"
+
+
+class LicensingJurisdiction(StrEnum):
+    """Distinguish mainland and free-zone licensing authorities."""
+
+    MAINLAND = "MAINLAND"
+    FREE_ZONE = "FREE_ZONE"
+
+
 class AccountType(StrEnum):
     """Represent one payout destination kind."""
 

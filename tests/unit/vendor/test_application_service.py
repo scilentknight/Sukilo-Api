@@ -59,6 +59,9 @@ class Repository:
         """Record a vendor."""
         self.vendors.append(vendor)
 
+    def flush(self) -> None:
+        """Keep staged in-memory rows immediately visible."""
+
     def add_country(self, country: VendorCountry) -> None:
         """Record a country application."""
         self.countries.append(country)

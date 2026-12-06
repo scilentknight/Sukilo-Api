@@ -1,4 +1,3 @@
-from app.core.config import settings
 """Deliver authentication mail without logging message contents."""
 
 import logging
@@ -17,6 +16,8 @@ _development_code: ContextVar[str | None] = ContextVar("sukilo_development_otp",
 _OTP_SUBJECTS = {
     OtpPurpose.REGISTER: "Your Sukilo verification code",
     OtpPurpose.RESET: "Your Sukilo password reset code",
+    OtpPurpose.VENDOR_REGISTER: "Your Sukilo seller verification code",
+    OtpPurpose.VENDOR_RESET: "Your Sukilo seller password reset code",
     OtpPurpose.VERIFY_EMAIL: "Confirm your new Sukilo email",
     OtpPurpose.VERIFY_PHONE: "Your Sukilo verification code",
     OtpPurpose.STEP_UP: "Your Sukilo security code",
@@ -101,8 +102,6 @@ class SmtpNotificationSender:
             )
             return
         self._send(_otp_message(notification, self.sender), notification.purpose.value)
-        if settings.APP_ENV.casefold() != "production":
-            remember_development_code(notification.code)
 
     def send_security(self, notification: SecurityNotification) -> None:
         """Email one security notice."""

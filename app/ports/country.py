@@ -1,8 +1,12 @@
 """Define the identity subsystem's narrow country contract."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,3 +77,11 @@ class CountryReader(Protocol):
     ) -> str:
         """Return the active consent policy version."""
         ...
+
+
+type CountrySource = CountryReader | Callable[["Session"], CountryReader]
+
+
+def bind_country_reader(source: CountrySource, db: "Session") -> CountryReader:
+    """Bind the database adapter to a request or reuse an injected reader."""
+    return source(db) if callable(source) else source

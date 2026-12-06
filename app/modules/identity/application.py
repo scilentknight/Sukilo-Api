@@ -20,6 +20,7 @@ from app.modules.identity.repository import (
     AuthGrantRepository,
     OtpRepository,
     SessionRepository,
+    SocialChallengeRepository,
 )
 from app.modules.identity.service import (
     AccountService,
@@ -33,6 +34,8 @@ from app.modules.identity.security_events import (
     SecurityObservability,
 )
 from app.modules.identity.sessions import SessionService
+from app.modules.identity.social_login import SocialLoginService
+from app.modules.identity.social_tokens import SocialTokenVerifier
 from app.modules.identity.tokens import TokenError, TokenService
 from app.modules.identity.types import (
     AccountStatus,
@@ -40,7 +43,7 @@ from app.modules.identity.types import (
     OtpChannel,
     OtpPurpose,
 )
-from app.ports.country import CountryReader
+from app.ports.country import CountrySource, bind_country_reader
 from app.ports.audit import AuditWriter, NoOpAuditWriter
 from sqlalchemy.orm import Session
 
@@ -65,6 +68,7 @@ class IdentityApplication:
     identifier_change_ttl: timedelta = timedelta(minutes=5)
     data_export_ttl: timedelta = timedelta(minutes=15)
     events: SecurityEventRecorder | None = None
+    social: SocialLoginService | None = None
 
     def authenticate(
         self,
@@ -225,7 +229,7 @@ class IdentityApplicationBuilder:
         *,
         digests: DigestService,
         tokens: TokenService,
-        countries: CountryReader,
+        countries: CountrySource,
         notifications: NotificationSender,
         rate_limiter: RateLimiter,
         audit_writer: AuditWriter,
@@ -234,7 +238,9 @@ class IdentityApplicationBuilder:
         otp_ttl: timedelta = timedelta(minutes=5),
         reset_ttl: timedelta = timedelta(minutes=10),
         otp_max_attempts: int = 5,
+        otp_resend_cooldown: timedelta = timedelta(seconds=30),
         allow_noop_audit: bool = False,
+        social_verifier: SocialTokenVerifier | None = None,
     ) -> None:
         """Initialize reusable adapters and authentication policy."""
         if isinstance(audit_writer, NoOpAuditWriter) and not allow_noop_audit:
@@ -250,6 +256,8 @@ class IdentityApplicationBuilder:
         self.otp_ttl = otp_ttl
         self.reset_ttl = reset_ttl
         self.otp_max_attempts = otp_max_attempts
+        self.otp_resend_cooldown = otp_resend_cooldown
+        self.social_verifier = social_verifier
         self.passwords = PasswordHasher()
         self.dummy_password_hash = self.passwords.hash_password(
             "dummy-password-never-used"
@@ -259,6 +267,7 @@ class IdentityApplicationBuilder:
 
     def __call__(self, db: Session) -> IdentityApplication:
         """Build identity services sharing one SQLAlchemy transaction."""
+        countries = bind_country_reader(self.countries, db)
         accounts = AccountRepository(db)
         observability = SecurityObservability(
             sink=self.security_sink,
@@ -301,8 +310,9 @@ class IdentityApplicationBuilder:
             account_repository=accounts,
             passwords=self.passwords,
             otp=otp,
-            countries=self.countries,
+            countries=countries,
             clock=self.clock,
+            resend_interval=self.otp_resend_cooldown,
         )
         authentication = AuthenticationService(
             account_repository=accounts,
@@ -310,7 +320,7 @@ class IdentityApplicationBuilder:
             sessions=sessions,
             clock=self.clock,
             dummy_password_hash=self.dummy_password_hash,
-            countries=self.countries,
+            countries=countries,
             digests=self.digests,
             rate_limiter=self.rate_limiter,
             events=events,
@@ -323,8 +333,16 @@ class IdentityApplicationBuilder:
             sessions=sessions,
             notifications=self.notifications,
             reset_ttl=self.reset_ttl,
-            countries=self.countries,
+            countries=countries,
             events=events,
+        )
+        social = (
+            SocialLoginService(
+                verifier=self.social_verifier, challenges=SocialChallengeRepository(db),
+                accounts=accounts, sessions=sessions, countries=countries,
+                rate_limiter=self.rate_limiter, clock=self.clock,
+            )
+            if self.social_verifier is not None else None
         )
         return IdentityApplication(
             registration=registration,
@@ -340,4 +358,5 @@ class IdentityApplicationBuilder:
             notifications=self.notifications,
             clock=self.clock,
             events=events,
+            social=social,
         )
