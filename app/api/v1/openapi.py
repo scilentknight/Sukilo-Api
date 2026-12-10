@@ -22,6 +22,8 @@ API_TAGS = [
     {"name": "Products", "description": "Product lookup and multipart product creation."},
     {"name": "Search", "description": "Product discovery by barcode or image."},
     {"name": "Access", "description": "Role definitions, permissions, and scoped assignments."},
+    {"name": "Admin authentication", "description": "Separate Super Admin and approved Country Admin sessions."},
+    {"name": "Country Admin onboarding", "description": "Invite staff, submit evidence, and decide applications."},
     {"name": "Admin", "description": "Administrative overview and marketplace records."},
     {"name": "Health", "description": "Service and database status."},
     {"name": "Vectors", "description": "Image vector indexing, search, and diagnostics."},
@@ -110,7 +112,8 @@ def _describe_parameter(
 ) -> None:
     name = parameter["name"]
     if parameter["in"] == "cookie":
-        if name in {settings.AUTH_CSRF_COOKIE_NAME, f"{settings.AUTH_CSRF_COOKIE_NAME}_vendor"}:
+        csrf = settings.AUTH_CSRF_COOKIE_NAME
+        if name in {csrf, f"{csrf}_vendor", f"{csrf}_staff", f"{csrf}_super_admin"}:
             description = "CSRF cookie sent by the browser. Required for this operation."
         else:
             description = "Refresh cookie sent by the browser."

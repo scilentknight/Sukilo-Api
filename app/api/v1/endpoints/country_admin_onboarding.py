@@ -1,0 +1,247 @@
+"""Expose the staff appointment and verification workflow in Swagger."""
+
+from collections.abc import Awaitable, Callable
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response, Security
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
+
+from app.api.v1.country_admin_upload import country_admin_upload_openapi, parse_country_admin_upload
+from app.api.v1.endpoints.admin import require_admin
+from app.api.v1.endpoints.auth import _auth_error, _rate_limit_error, get_identity_application
+from app.core.api_routes import PrivateValidationRoute
+from app.core.auth_context import AuthContext
+from app.core.config import settings
+from app.core.database import get_db
+from app.modules.access.application import AccessApplication
+from app.modules.access.dependencies import get_access_application
+from app.modules.access.service import AssignmentConflictError, AssignmentError
+from app.modules.admin.onboarding_evidence import EvidenceUpload, OnboardingError
+from app.modules.admin.onboarding_repository import OnboardingRepository
+from app.modules.admin.onboarding_schemas import (
+    AcceptInvitationRequest,
+    ApplicationDetail,
+    ApplicationResponse,
+    ApplicationStatus,
+    EvidenceResponse,
+    InviteCountryAdminRequest,
+    NomineeSessionResponse,
+    ReviewCountryAdminRequest,
+)
+from app.modules.admin.onboarding_service import OnboardingService
+from app.modules.identity.application import IdentityApplication
+from app.modules.identity.grants import AuthGrantError
+from app.modules.identity.rate_limits import RateLimitExceeded
+from app.modules.identity.service import AccountServiceError
+from app.modules.market.repository import DatabaseCountryReader
+
+
+class OnboardingRoute(PrivateValidationRoute):
+    """Translate workflow errors and disable caching of sensitive responses."""
+
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        """Wrap request processing without returning traces or SQL parameters."""
+        handle = super().get_route_handler()
+        async def handler(request: Request) -> Response:
+            response = await _handle_errors(handle, request)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        return handler
+
+
+async def _handle_errors(handle: Callable[[Request], Awaitable[Response]], request: Request) -> Response:
+    try:
+        return await handle(request)
+    except OnboardingError as exc:
+        headers = {"WWW-Authenticate": "Bearer"} if exc.status == 401 else None
+        if exc.status == 429:
+            headers = {"Retry-After": "60"}
+        raise HTTPException(exc.status, {"code": exc.code, "message": str(exc)}, headers=headers) from None
+    except RateLimitExceeded as exc:
+        raise _rate_limit_error(exc) from None
+    except AccountServiceError:
+        raise _auth_error() from None
+    except (AssignmentConflictError, IntegrityError):
+        raise HTTPException(409, "The request conflicts with an existing staff account or role assignment.") from None
+    except AuthGrantError:
+        raise HTTPException(403, "The step-up grant is invalid, expired, or already used. Request a new grant.") from None
+    except AssignmentError:
+        raise HTTPException(403, "This Country Admin role could not be granted.") from None
+
+
+router = APIRouter(
+    prefix="/admin/country-admin-onboarding", tags=["Country Admin onboarding"],
+    route_class=OnboardingRoute,
+    responses={
+        401: {"description": "A valid session or invitation is required."},
+        403: {"description": "The caller lacks the required scope, role, or step-up grant."},
+        409: {"description": "The request conflicts with the current application, checklist, or staff record."},
+    },
+)
+_onboarding_bearer = HTTPBearer(
+    scheme_name="CountryAdminOnboarding", auto_error=False,
+    description="Paste the onboarding_token from Accept Invitation or Country Admin login. It is not an IAM access token.",
+)
+Database = Annotated[Session, Depends(get_db)]
+Identity = Annotated[IdentityApplication, Depends(get_identity_application)]
+SuperAdmin = Annotated[AuthContext, Depends(require_admin)]
+Access = Annotated[AccessApplication, Depends(get_access_application)]
+NomineeToken = Annotated[HTTPAuthorizationCredentials | None, Security(_onboarding_bearer)]
+ApplicationId = Annotated[UUID, Path(description="Application UUID from the invitation or review queue.")]
+DocumentId = Annotated[UUID, Path(description="Document UUID from the submitted application's document list.")]
+
+
+def get_onboarding_service(db: Database, identity: Identity) -> OnboardingService:
+    """Compose the request-scoped staff workflow and its private adapters."""
+    setup_url = settings.COUNTRY_ADMIN_SETUP_URL or f"{settings.FRONTEND_URL.rstrip('/')}/admin/country-admin/setup"
+    return OnboardingService(
+        OnboardingRepository(db), identity, DatabaseCountryReader(db),
+        document_key=settings.COUNTRY_ADMIN_DOCUMENT_ENCRYPTION_KEY, setup_url=setup_url,
+        production=settings.APP_ENV.casefold() == "production",
+    )
+
+
+Onboarding = Annotated[OnboardingService, Depends(get_onboarding_service)]
+
+
+@router.post("/applications", status_code=201, responses={
+    503: {"description": "Invitation email could not be delivered or is not configured."},
+})
+def invite_country_admin(
+    payload: InviteCountryAdminRequest, actor: SuperAdmin, service: Onboarding, db: Database,
+) -> ApplicationResponse:
+    """Create a pending staff account and email a one-time setup link for an active market."""
+    row = service.invite(actor, payload)
+    result = service.summary(row)
+    db.commit()
+    return result
+
+
+@router.get("/applications")
+def list_country_admin_applications(
+    actor: SuperAdmin, service: Onboarding,
+    country_code: Annotated[str | None, Query(pattern=r"^[A-Za-z]{2}$", description="Filter by market.")] = None,
+    status: Annotated[ApplicationStatus | None, Query(description="Filter by onboarding status.")] = None,
+    limit: Annotated[int, Query(ge=1, le=100, description="Maximum returned applications.")] = 25,
+    offset: Annotated[int, Query(ge=0, description="Number of applications to skip.")] = 0,
+) -> list[ApplicationResponse]:
+    """List staff applications for Super Admin review."""
+    del actor
+    return service.list(country_code, status, limit, offset)
+
+
+@router.get("/applications/{application_id}")
+def read_country_admin_application(
+    application_id: ApplicationId, actor: SuperAdmin, service: Onboarding,
+) -> ApplicationDetail:
+    """Show the pinned policy, submitted evidence metadata, and prior decisions."""
+    del actor
+    return service.detail(service.get(application_id))
+
+
+@router.post("/applications/{application_id}/resend-invitation")
+def resend_country_admin_invitation(
+    application_id: ApplicationId, actor: SuperAdmin, service: Onboarding, db: Database,
+) -> ApplicationResponse:
+    """Invalidate the previous setup link and resend an unaccepted invitation."""
+    del actor
+    result = service.summary(service.resend(application_id))
+    db.commit()
+    return result
+
+
+@router.get("/applications/{application_id}/documents/{document_id}", response_class=Response, responses={
+    200: {
+        "description": "Private submitted document, returned as a download.",
+        "content": {
+            media_type: {"schema": {"type": "string", "format": "binary"}}
+            for media_type in ("application/pdf", "image/jpeg", "image/png")
+        },
+    },
+    404: {"description": "No matching submitted document belongs to this application."},
+})
+def download_country_admin_document(
+    application_id: ApplicationId, document_id: DocumentId, actor: SuperAdmin, service: Onboarding,
+) -> Response:
+    """Download only submitted evidence as an attachment after Super Admin authorization."""
+    del actor
+    media_type, content = service.document(application_id, document_id)
+    extension = {"application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png"}[media_type]
+    return Response(content, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="evidence-{document_id}.{extension}"',
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.post("/applications/{application_id}/decision")
+def review_country_admin_application(
+    application_id: ApplicationId, payload: ReviewCountryAdminRequest, actor: SuperAdmin,
+    service: Onboarding, db: Database, access: Access,
+    step_up: Annotated[str | None, Header(
+        alias="X-Step-Up-Grant", description="Required on approval; use the grant for iam.assignment.grant.",
+    )] = None,
+) -> ApplicationDetail:
+    """Approve, request corrections, or reject the exact submitted revision."""
+    row = service.get(application_id, lock=True)
+    service.decide(actor, row, payload, access.assignments, step_up)
+    db.commit()
+    access.assignments.commit_invalidations()
+    return service.detail(row)
+
+
+@router.post("/nominee/accept")
+def accept_country_admin_invitation(
+    payload: AcceptInvitationRequest, service: Onboarding, db: Database,
+) -> NomineeSessionResponse:
+    """Set a staff password from the email invitation and get an onboarding-only token."""
+    result = service.accept(payload.application_id, payload.invitation_token, payload.new_password)
+    db.commit()
+    return result
+
+
+@router.get("/nominee/me")
+def read_country_admin_nominee(service: Onboarding, credentials: NomineeToken) -> ApplicationDetail:
+    """Read the nominee's own checklist, submission status, and review reasons."""
+    return service.detail(service.nominee(_credential(credentials)), nominee=True)
+
+
+async def read_nominee_upload(
+    request: Request, service: Onboarding, credentials: NomineeToken,
+) -> EvidenceUpload:
+    """Authenticate before parsing the bounded multipart request."""
+    await run_in_threadpool(service.nominee, _credential(credentials))
+    return await parse_country_admin_upload(request)
+
+
+@router.post("/nominee/documents", status_code=201, openapi_extra=country_admin_upload_openapi(), responses={
+    413: {"description": "The upload exceeded the 10 MiB limit."},
+    415: {"description": "Use multipart/form-data with a PDF, JPEG, or PNG file."},
+})
+def upload_country_admin_document(
+    service: Onboarding, credentials: NomineeToken, db: Database,
+    upload: Annotated[EvidenceUpload, Depends(read_nominee_upload)],
+) -> EvidenceResponse:
+    """Upload or replace an accepted document while the application is editable."""
+    row = service.nominee(_credential(credentials), lock=True)
+    result = EvidenceResponse.model_validate(service.upload(row, upload))
+    db.commit()
+    return result
+
+
+@router.post("/nominee/submit")
+def submit_country_admin_evidence(
+    service: Onboarding, credentials: NomineeToken, db: Database,
+) -> ApplicationDetail:
+    """Validate the checklist and lock this revision for Super Admin review."""
+    row = service.nominee(_credential(credentials), lock=True)
+    service.submit(row)
+    db.commit()
+    return service.detail(row, nominee=True)
+
+
+def _credential(credentials: HTTPAuthorizationCredentials | None) -> str | None:
+    return credentials.credentials if credentials else None

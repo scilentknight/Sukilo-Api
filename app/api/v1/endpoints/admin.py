@@ -3,7 +3,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.auth_context import AuthContext
@@ -14,6 +14,11 @@ from app.modules.access.dependencies import (
     require_authenticated,
 )
 from app.modules.admin import queries
+from app.modules.admin.onboarding_policy import (
+    CountryAdminPolicy,
+    CountryAdminPolicyUnavailable,
+    load_country_admin_policy,
+)
 from app.modules.admin.schemas import (
     AdminCountryResponse,
     AdminOverviewResponse,
@@ -53,31 +58,70 @@ from app.modules.catalog.types import (
 )
 from app.modules.customers.profile import mask_email, mask_phone
 from app.modules.identity.types import AccountStatus
+from app.modules.market.repository import DatabaseCountryReader
 from app.modules.vendor.types import OnboardingStatus, VendorStatus
 from app.ports.country import CountryReader
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
-ADMIN_ROLE_CODES = frozenset(
-    {
-        "SUPER_ADMIN",
-        "COUNTRY_ADMIN",
-        "COUNTRY_FINANCE",
-        "COUNTRY_OPERATIONS",
-        "MODERATOR_SUPPORT",
-    }
-)
-
-
 def require_admin(
     context: Annotated[AuthContext, Depends(require_authenticated)],
     application: Annotated[AccessApplication, Depends(get_access_application)],
 ) -> AuthContext:
-    """Allow any marketplace administrator role and no one else."""
-    roles = set(application.assignments.list_own_role_codes(context))
-    if not roles.intersection(ADMIN_ROLE_CODES):
-        raise HTTPException(status_code=403, detail="Access is denied.")
+    """Keep global dashboard data restricted to Super Admins."""
+    if "SUPER_ADMIN" not in application.assignments.list_own_role_codes(context):
+        raise HTTPException(status_code=403, detail="Super Admin access is required.")
     return context
+
+
+@router.get(
+    "/country-admin-onboarding/requirements/{country_code}",
+    responses={
+        403: {"description": "Super Admin access is required."},
+        404: {"description": "The market has no effective Country Admin onboarding policy."},
+    },
+)
+def country_admin_requirements(
+    country_code: Annotated[str, Path(pattern=r"^[A-Za-z]{2}$")],
+    db: Annotated[Session, Depends(get_db)],
+    context: Annotated[AuthContext, Depends(require_admin)],
+) -> CountryAdminPolicy:
+    """Read the approved evidence requirements for one market."""
+    del context
+    try:
+        return load_country_admin_policy(DatabaseCountryReader(db), country_code)
+    except CountryAdminPolicyUnavailable:
+        raise HTTPException(
+            status_code=404, detail="Country Admin onboarding policy is unavailable for this market.",
+        ) from None
+
+
+@router.get(
+    "/countries/{country_code}/overview",
+    responses={
+        403: {"description": "There is no active admin assignment for the selected country."},
+        404: {"description": "The selected market is unavailable."},
+    },
+)
+def read_country_overview(
+    country_code: Annotated[str, Path(pattern=r"^[A-Za-z]{2}$")],
+    db: Annotated[Session, Depends(get_db)],
+    context: Annotated[AuthContext, Depends(require_authenticated)],
+    application: Annotated[AccessApplication, Depends(get_access_application)],
+) -> AdminCountryResponse:
+    """Return dashboard counters for the exact country the caller can administer."""
+    try:
+        country = DatabaseCountryReader(db).resolve_country(country_code)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Market is unavailable.") from None
+    if not application.assignments.can_read_country_dashboard(context, country.country_id):
+        raise HTTPException(status_code=403, detail="Access is denied for this country.")
+    usage = queries.get_country_usage(db, country.country_id)
+    return AdminCountryResponse(
+        country_id=usage.country_id, code=country.code, applications=usage.applications,
+        pending_applications=usage.pending_applications,
+        enabled_categories=usage.enabled_categories, published_offers=usage.published_offers,
+    )
 
 
 def get_countries(request: Request) -> CountryReader:

@@ -5,7 +5,9 @@ from fastapi import APIRouter
 from app.api.v1.endpoints import (
     access,
     admin,
+    admin_auth,
     auth,
+    country_admin_onboarding,
     customers,
     health,
     markets,
@@ -24,6 +26,8 @@ from app.core.api_routes import VALIDATION_RESPONSES
 api_router = APIRouter(responses=VALIDATION_RESPONSES)
 api_router.include_router(access.router)
 api_router.include_router(admin.router)
+api_router.include_router(admin_auth.router)
+api_router.include_router(country_admin_onboarding.router)
 api_router.include_router(auth.router)
 api_router.include_router(auth.vendor_auth_router)
 api_router.include_router(customers.router)

@@ -82,6 +82,8 @@ class Settings(BaseSettings):
     APPLE_SERVICES_ID: str | None = None
     PAYOUT_ENCRYPTION_KEY: str | None = None
     VENDOR_DOCUMENT_ENCRYPTION_KEY: str | None = None
+    COUNTRY_ADMIN_DOCUMENT_ENCRYPTION_KEY: str | None = None
+    COUNTRY_ADMIN_SETUP_URL: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",

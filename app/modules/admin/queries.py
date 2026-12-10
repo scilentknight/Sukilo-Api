@@ -411,33 +411,27 @@ def list_country_usage(db: Session) -> list[CountryUsageView]:
             .distinct()
         )
     )
-    usages: list[CountryUsageView] = []
-    for country_id in sorted(country_ids):
-        usages.append(
-            CountryUsageView(
-                country_id=country_id,
-                applications=_count(db, VendorCountry, VendorCountry.country_id == country_id),
-                pending_applications=_count(
-                    db,
-                    VendorCountry,
-                    VendorCountry.country_id == country_id,
-                    VendorCountry.onboarding_status.in_(_PENDING_ONBOARDING),
-                ),
-                enabled_categories=_count(
-                    db,
-                    CategoryCountry,
-                    CategoryCountry.country_id == country_id,
-                    CategoryCountry.enabled.is_(True),
-                ),
-                published_offers=_count(
-                    db,
-                    OfferCountry,
-                    OfferCountry.country_id == country_id,
-                    OfferCountry.publication_status == PublicationStatus.PUBLISHED,
-                ),
-            )
-        )
-    return usages
+    return [get_country_usage(db, country_id) for country_id in sorted(country_ids)]
+
+
+def get_country_usage(db: Session, country_id: UUID) -> CountryUsageView:
+    """Return dashboard counters scoped to one country."""
+    return CountryUsageView(
+        country_id=country_id,
+        applications=_count(db, VendorCountry, VendorCountry.country_id == country_id),
+        pending_applications=_count(
+            db, VendorCountry, VendorCountry.country_id == country_id,
+            VendorCountry.onboarding_status.in_(_PENDING_ONBOARDING),
+        ),
+        enabled_categories=_count(
+            db, CategoryCountry, CategoryCountry.country_id == country_id,
+            CategoryCountry.enabled.is_(True),
+        ),
+        published_offers=_count(
+            db, OfferCountry, OfferCountry.country_id == country_id,
+            OfferCountry.publication_status == PublicationStatus.PUBLISHED,
+        ),
+    )
 
 
 def list_customers(

@@ -37,6 +37,8 @@ Development authentication starts without a real SMTP server or a secret manager
 
 Set `SMTP_HOST` and `SMTP_FROM` to deliver OTP and security mail. In development, leaving those empty writes each message to `data/outbox` as an `.eml` file. The code is only inside that file. Logs record that a message was saved and never include the code or the address. SMS is not sent. `GET /api/v1/access/me` returns the signed-in account's active role codes; customers receive an empty list.
 
+For the separate Super Admin login and Country Admin invitation, verification, and approval APIs, see the [Country Admin onboarding guide](docs/backend/country-admin-onboarding.md).
+
 ## Current gaps
 
 - SMS is not delivered. Email is sent only when `SMTP_HOST` and `SMTP_FROM` are set; otherwise development saves the message under `data/outbox`.

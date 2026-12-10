@@ -1,6 +1,7 @@
 """Expose thin HTTP routes for identity authentication workflows."""
 
 import secrets
+from collections.abc import Callable
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -27,6 +28,7 @@ from app.core.database import get_db
 from app.modules.identity.application import IdentityApplication
 from app.modules.identity.grants import AuthGrantError
 from app.modules.identity.mail import clear_development_code, take_development_code
+from app.modules.identity.models import UserAccount
 from app.modules.identity.otp import OtpCodeInvalidError, OtpError
 from app.modules.identity.passwords import PasswordPolicyError
 from app.modules.identity.rate_limits import RateLimitExceeded
@@ -34,6 +36,7 @@ from app.modules.identity.schemas import (
     AccessTokenResponse,
     ChallengeAcceptedResponse,
     LoginRequest,
+    PasswordLoginRequest,
     MessageResponse,
     OTP_EXAMPLES,
     OtpRequest,
@@ -374,7 +377,9 @@ def login(
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> AccessTokenResponse:
     """Sign in to the customer portal. Copy `access_token` into Swagger's Authorize dialog."""
-    return _login(payload, request, response, db, application, AuthPortal.CUSTOMER)
+    return login_with_password(
+        payload, request, response, db, application, AuthPortal.CUSTOMER, country_code=payload.country_code,
+    )
 
 
 @router.post(
@@ -478,20 +483,25 @@ def login_vendor(
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> AccessTokenResponse:
     """Sign in with the seller account's credentials. Customer credentials are not accepted."""
-    return _login(payload, request, response, db, application, AuthPortal.VENDOR)
+    return login_with_password(
+        payload, request, response, db, application, AuthPortal.VENDOR, country_code=payload.country_code,
+    )
 
 
-def _login(
-    payload: LoginRequest, request: Request, response: Response,
+def login_with_password(
+    payload: PasswordLoginRequest, request: Request, response: Response,
     db: Session, application: IdentityApplication, portal: AuthPortal,
+    *, country_code: str | None = None, permitted: Callable[[UserAccount], bool] | None = None,
+    super_admin_session: bool = False,
 ) -> AccessTokenResponse:
+    """Issue a session after successful credentials and any portal eligibility check."""
     try:
         client_host = request.client.host if request.client is not None else ""
         user_agent = request.headers.get("user-agent", "")
         pair = application.authentication.login(
             identifier=payload.identifier,
             password=payload.password,
-            country_code=payload.country_code,
+            country_code=country_code,
             device_id=payload.device_id,
             device_name=payload.device_name,
             ip_hash=application.digests.digest("ip-address", client_host),
@@ -500,9 +510,10 @@ def _login(
                 user_agent,
             ),
             portal=portal,
+            **({"permitted": permitted} if permitted is not None else {}),
         )
         db.commit()
-        csrf_token = _set_session_cookies(response, pair, portal)
+        csrf_token = _set_session_cookies(response, pair, portal, super_admin=super_admin_session)
         return AccessTokenResponse(
             access_token=pair.access_token,
             csrf_token=csrf_token,
@@ -689,14 +700,20 @@ def refresh_vendor_token(
 def _refresh(
     request: Request, response: Response, db: Session, application: IdentityApplication,
     refresh_token: str | None, csrf_cookie: str | None, csrf_header: str | None, portal: AuthPortal,
+    *, super_admin: bool = False, permitted: Callable[[AuthContext], bool] | None = None,
 ) -> AccessTokenResponse | JSONResponse:
     _require_cookie_csrf(request, csrf_cookie, csrf_header)
     if refresh_token is None:
         raise _auth_error()
     try:
         pair = application.sessions.rotate(refresh_token, portal=portal)
+        if permitted is not None:
+            actor = application.authenticate(pair.access_token, uuid4())
+            if not permitted(actor):
+                application.sessions.revoke_owned(actor.user_id, actor.session_id)
+                raise SessionError("Admin role is no longer active.")
         db.commit()
-        csrf_token = _set_session_cookies(response, pair, portal)
+        csrf_token = _set_session_cookies(response, pair, portal, super_admin=super_admin)
         return AccessTokenResponse(
             access_token=pair.access_token,
             csrf_token=csrf_token,
@@ -707,7 +724,7 @@ def _refresh(
         error = JSONResponse(
             status_code=denied.status_code, content={"detail": denied.detail}, headers=denied.headers,
         )
-        _clear_session_cookies(error, portal)
+        _clear_session_cookies(error, portal, super_admin=super_admin)
         return error
 
 
@@ -749,12 +766,13 @@ def logout_vendor(
 def _logout(
     request: Request, response: Response, db: Session, application: IdentityApplication,
     refresh_token: str | None, csrf_cookie: str | None, csrf_header: str | None, portal: AuthPortal,
+    *, super_admin: bool = False,
 ) -> MessageResponse:
     _require_cookie_csrf(request, csrf_cookie, csrf_header)
     if refresh_token is not None:
         application.sessions.revoke_by_refresh_token(refresh_token, portal=portal)
     db.commit()
-    _clear_session_cookies(response, portal)
+    _clear_session_cookies(response, portal, super_admin=super_admin)
     return MessageResponse(message="Signed out.")
 
 
@@ -874,15 +892,27 @@ def _verify_otp_by_purpose(
     raise OtpError("OTP purpose is unavailable.")
 
 
-def _cookie_scope(portal: AuthPortal) -> tuple[str, str, str]:
+def _cookie_scope(portal: AuthPortal, *, super_admin: bool = False) -> tuple[str, str, str]:
+    if super_admin:
+        return (
+            f"{settings.AUTH_COOKIE_NAME}_super_admin", f"{settings.AUTH_CSRF_COOKIE_NAME}_super_admin",
+            "/api/v1/admin/super-admin",
+        )
     if portal == AuthPortal.VENDOR:
         return _VENDOR_REFRESH_COOKIE, _VENDOR_CSRF_COOKIE, "/api/v1/vendor"
+    if portal == AuthPortal.STAFF:
+        return (
+            f"{settings.AUTH_COOKIE_NAME}_staff", f"{settings.AUTH_CSRF_COOKIE_NAME}_staff",
+            "/api/v1/admin/country-admin",
+        )
     return settings.AUTH_COOKIE_NAME, settings.AUTH_CSRF_COOKIE_NAME, "/api/v1/auth"
 
 
-def _set_session_cookies(response: Response, pair: TokenPair, portal: AuthPortal) -> str:
+def _set_session_cookies(
+    response: Response, pair: TokenPair, portal: AuthPortal, *, super_admin: bool = False,
+) -> str:
     csrf_token = secrets.token_urlsafe(32)
-    refresh_name, csrf_name, path = _cookie_scope(portal)
+    refresh_name, csrf_name, path = _cookie_scope(portal, super_admin=super_admin)
     common = {
         "secure": settings.AUTH_COOKIE_SECURE,
         "samesite": settings.AUTH_COOKIE_SAMESITE,
@@ -904,8 +934,8 @@ def _set_session_cookies(response: Response, pair: TokenPair, portal: AuthPortal
     return csrf_token
 
 
-def _clear_session_cookies(response: Response, portal: AuthPortal) -> None:
-    refresh_name, csrf_name, path = _cookie_scope(portal)
+def _clear_session_cookies(response: Response, portal: AuthPortal, *, super_admin: bool = False) -> None:
+    refresh_name, csrf_name, path = _cookie_scope(portal, super_admin=super_admin)
     response.delete_cookie(refresh_name, path=path)
     response.delete_cookie(csrf_name, path=path)
 

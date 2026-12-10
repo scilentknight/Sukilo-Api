@@ -166,7 +166,25 @@ class AssignmentService:
         Customers have no assignment and receive an empty list. This does not
         require `iam.assignment.read`.
         """
+        self._bind_self(actor)
         return self.repository.list_active_role_codes(actor.user_id, self.clock())
+
+    def can_read_country_dashboard(self, actor: AuthContext, country_id: UUID) -> bool:
+        """Check whether the actor may read a single market's dashboard."""
+        self._bind_self(actor)
+        now = self.clock()
+        return (
+            "SUPER_ADMIN" in self.repository.list_active_role_codes(actor.user_id, now)
+            or self.repository.has_country_admin_scope(actor.user_id, country_id, now)
+        )
+
+    def can_sign_in_as_admin(self, verified_user_id: UUID, country_id: UUID | None) -> bool:
+        """Check admin eligibility after password verification and before session creation."""
+        self._bind_self_user(verified_user_id, None)
+        now = self.clock()
+        if country_id is None:
+            return "SUPER_ADMIN" in self.repository.list_active_role_codes(verified_user_id, now)
+        return self.repository.has_country_admin_scope(verified_user_id, country_id, now)
 
     def list_assignments(
         self,
@@ -332,14 +350,17 @@ class AssignmentService:
 
     def _bind_self(self, actor: AuthContext) -> None:
         """Let the actor read only their own assignment rows."""
+        self._bind_self_user(actor.user_id, actor.correlation_id)
+
+    def _bind_self_user(self, user_id: UUID, correlation_id: UUID | None) -> None:
         bind_database_context(
             self.transaction.session,
             DatabaseRequestContext(
                 authorization_mode=AuthorizationMode.SELF,
-                actor_user_id=actor.user_id,
-                effective_user_id=actor.user_id,
+                actor_user_id=user_id,
+                effective_user_id=user_id,
                 action_class="ASSIGNMENT_SELF",
-                correlation_id=actor.correlation_id,
+                correlation_id=correlation_id,
             ),
         )
 

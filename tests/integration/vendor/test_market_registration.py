@@ -1,8 +1,12 @@
 """Verify signup and seller country onboarding against a migrated database."""
 
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -10,13 +14,14 @@ from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
-from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.orm import Session
+from sqlalchemy import Connection, Engine, create_engine, event, text
+from sqlalchemy.orm import Session, SessionTransaction
 
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.database import get_db
 from app.modules.access.bootstrap import configure_access
+from app.modules.admin.onboarding_policy import AdminEvidenceChecklist, load_country_admin_policy
 from app.modules.customers.bootstrap import configure_customers
 from app.modules.identity.bootstrap import build_identity_application_factory
 from app.modules.identity.mail import DevelopmentOutboxSender
@@ -197,6 +202,18 @@ def test_market_registry_and_effective_country_checklists(
         "NP": "+977", "AE": "+971", "VN": "+84", "KH": "+855",
     }
     assert all(not row["checkout_enabled"] for row in response.json())
+    assert {
+        row["code"]: [
+            (language["language_code"], language["locale_code"], language["direction"])
+            for language in row["languages"]
+        ]
+        for row in response.json()
+    } == {
+        "NP": [("en", "en-NP", "LTR"), ("ne", "ne-NP", "LTR")],
+        "AE": [("en", "en-AE", "LTR"), ("ar", "ar-AE", "RTL")],
+        "VN": [("en", "en-VN", "LTR"), ("vi", "vi-VN", "LTR")],
+        "KH": [("en", "en-KH", "LTR"), ("km", "km-KH", "LTR")],
+    }
     for code, tax in (("NP", "PAN"), ("VN", "MST"), ("KH", "TIN")):
         policy = client.get(f"{API}/vendor/onboarding/requirements/{code}?vendor_type=COMPANY")
         assert policy.status_code == 200, policy.text
@@ -216,6 +233,346 @@ def test_market_registry_and_effective_country_checklists(
         assert connection.execute(text("""
             SELECT first_name, last_name FROM iam.user_account WHERE email = 'legacy@example.com'
         """)).one() == (None, None)
+
+
+def test_development_migration_seeds_country_admin_checklists(market_database: Engine) -> None:
+    """Make every supported market ready for invitations on a fresh development database."""
+    path = Path(__file__).resolve().parents[3] / "docs" / "backend" / "country-admin-policy-drafts.json"
+    expected = json.loads(path.read_text(encoding="utf-8"))
+    assert set(expected) == {"NP", "AE", "VN", "KH"}
+    with Session(market_database) as db:
+        for country_code, checklist in expected.items():
+            active = load_country_admin_policy(DatabaseCountryReader(db), country_code)
+            assert active.version == 1
+            assert active.checklist == AdminEvidenceChecklist.model_validate(checklist)
+
+
+@pytest.mark.parametrize("alternatives", [False, True])
+def test_admin_onboarding_requires_an_active_policy_and_super_admin(
+    client_and_clock: tuple[TestClient, Clock], market_database: Engine, alternatives: bool,
+) -> None:
+    """Keep staff checklists private and fail closed for inactive policies."""
+    client, _ = client_and_clock
+    email = f"admin-checklist-{alternatives}@example.com"
+    signup = _register(client, email, vendor=False)
+    assert _verify(client, signup, "REGISTER").status_code == 200
+    headers = _login(client, email)
+    country_code = "VN" if alternatives else "NP"
+    url = f"{API}/admin/country-admin-onboarding/requirements/{country_code}"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=headers).status_code == 403
+    user_id = client.get(f"{API}/me", headers=headers).json()["user_id"]
+    payload = '{"documents":[{"code":"IDENTITY","label":"Approved identity evidence"}]}'
+    if alternatives:
+        payload = (
+            '{"one_of":[{"code":"IDENTITY","label":"Identity document","options":['
+            '{"code":"VN_IDENTITY_CARD","label":"Vietnamese identity card"},'
+            '{"code":"VN_PASSPORT","label":"Vietnamese passport"}]}]}'
+        )
+    with market_database.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO iam.user_role_assignment (assignment_id, user_id, role_id, scope_type, created_by)
+            SELECT gen_random_uuid(), :user_id, role_id, 'GLOBAL', :user_id
+            FROM iam.role WHERE code = 'SUPER_ADMIN'
+        """), {"user_id": user_id})
+        connection.execute(text("""
+            INSERT INTO market.country_policy (
+                country_id, policy_type, version, payload, effective_from, status, created_by
+            )
+            SELECT country_id, 'COUNTRY_ADMIN_ONBOARDING', 2, CAST(:payload AS jsonb),
+                now() - interval '1 minute', 'APPROVED', :user_id
+            FROM market.country WHERE code = :country_code
+        """), {
+            "country_code": country_code,
+            "payload": payload,
+            "user_id": user_id,
+        })
+    before_activation = client.get(url, headers=headers)
+    assert before_activation.status_code == 200
+    assert before_activation.json()["version"] == 1
+    with market_database.begin() as connection:
+        connection.execute(text("""
+            UPDATE market.country_policy SET status = 'ACTIVE', effective_from = now()
+            WHERE policy_type = 'COUNTRY_ADMIN_ONBOARDING' AND created_by = :user_id
+        """), {"user_id": user_id})
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["country_code"] == country_code
+    assert response.json()["version"] == 2
+    checklist = response.json()["checklist"]
+    if alternatives:
+        assert checklist["documents"] == []
+        assert [option["code"] for option in checklist["one_of"][0]["options"]] == [
+            "VN_IDENTITY_CARD", "VN_PASSPORT",
+        ]
+    else:
+        assert checklist["documents"] == [
+            {"code": "IDENTITY", "label": "Approved identity evidence", "document_number_required": False},
+        ]
+        assert checklist["one_of"] == []
+    with market_database.begin() as connection:
+        connection.execute(text("""
+            UPDATE market.country_policy SET status = 'RETIRED'
+            WHERE policy_type = 'COUNTRY_ADMIN_ONBOARDING' AND created_by = :user_id
+        """), {"user_id": user_id})
+
+
+def test_country_admin_dashboard_cannot_read_other_markets_or_global_data(
+    client_and_clock: tuple[TestClient, Clock], market_database: Engine,
+) -> None:
+    """Enforce the assigned market before returning dashboard data."""
+    client, _ = client_and_clock
+    email = "country-dashboard-test@example.com"
+    signup = _register(client, email, vendor=False)
+    assert _verify(client, signup, "REGISTER").status_code == 200
+    headers = _login(client, email)
+    user_id = client.get(f"{API}/me", headers=headers).json()["user_id"]
+    with market_database.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO iam.user_role_assignment (
+                assignment_id, user_id, role_id, scope_type, scope_id, country_id, created_by
+            )
+            SELECT gen_random_uuid(), :user_id, role.role_id, 'COUNTRY',
+                country.country_id, country.country_id, :user_id
+            FROM iam.role AS role CROSS JOIN market.country AS country
+            WHERE role.code = 'COUNTRY_ADMIN' AND country.code = 'NP'
+        """), {"user_id": user_id})
+    nepal = client.get(f"{API}/admin/countries/NP/overview", headers=headers)
+    assert nepal.status_code == 200, nepal.text
+    assert nepal.json()["code"] == "NP"
+    assert nepal.json()["applications"] >= 1
+    assert client.get(f"{API}/admin/countries/AE/overview", headers=headers).status_code == 403
+    assert client.get(f"{API}/admin/overview", headers=headers).status_code == 403
+    assert client.get(f"{API}/admin/customers", headers=headers).status_code == 403
+
+
+def test_country_admin_invitation_review_and_scoped_login(
+    client_and_clock: tuple[TestClient, Clock], market_database: Engine,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep nominee sessions isolated until one submitted revision is approved."""
+    client, clock = client_and_clock
+    app = client.app
+    assert isinstance(app, FastAPI)
+    def runtime_db() -> Iterator[Session]:
+        """Supply the PostgreSQL runtime role through FastAPI's session dependency."""
+        yield from _runtime_sessions(market_database)
+    app.dependency_overrides[get_db] = runtime_db
+    monkeypatch.setattr(settings, "COUNTRY_ADMIN_DOCUMENT_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    admin = _onboarding_super_admin(client, market_database)
+    prefix = f"{API}/admin/country-admin-onboarding"
+    email = "country-admin-nominee@example.com"
+    payload = {
+        "first_name": "Asha", "last_name": "Sharma", "email": email,
+        "phone_e164": "+9779801234567", "country_code": "NP",
+    }
+    invite = client.post(f"{prefix}/applications", headers=admin, json=payload)
+    assert invite.status_code == 201, invite.text
+    assert "invitation_token" not in invite.json()
+    app_id = invite.json()["application_id"]
+    path = f"{prefix}/applications/{app_id}"
+    old_link = _staff_setup_link(tmp_path)
+    assert client.post(f"{path}/resend-invitation", headers=admin).status_code == 429
+    clock.advance(61)
+    assert client.post(f"{path}/resend-invitation", headers=admin).status_code == 200
+    assert client.post(f"{prefix}/nominee/accept", json=old_link).status_code == 401
+    setup = _staff_setup_link(tmp_path)
+    accepted = client.post(f"{prefix}/nominee/accept", json=setup)
+    assert accepted.status_code == 200, accepted.text
+    assert client.post(f"{prefix}/nominee/accept", json=setup).status_code == 401
+    nominee = {"Authorization": f"Bearer {accepted.json()['onboarding_token']}"}
+    staff_login = {"identifier": email, "password": PASSWORD, "country_code": "NP"}
+    pending = client.post(f"{API}/admin/country-admin/login", json=staff_login)
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["session_type"] == "onboarding"
+    assert pending.json()["application_status"] == "DRAFT"
+    assert "access_token" not in pending.json()
+    assert "set-cookie" not in pending.headers
+    assert client.get(f"{prefix}/nominee/me", headers=nominee).status_code == 401
+    nominee = {"Authorization": f"Bearer {pending.json()['onboarding_token']}"}
+    assert client.get(f"{API}/admin/countries/NP/overview", headers=nominee).status_code == 401
+    assert client.post(f"{API}/admin/country-admin/login", json={**staff_login, "country_code": "AE"}).status_code == 401
+    assert client.post(f"{API}/auth/login", json=staff_login).status_code == 401
+    assert client.get(f"{prefix}/applications", headers=nominee).status_code == 401
+    assert client.post(f"{prefix}/nominee/submit", headers=nominee).status_code == 409
+    first = _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\nsynthetic first test document")
+    document_url = f"{path}/documents/{first}"
+    assert client.get(document_url, headers=nominee).status_code == 401
+    assert client.get(document_url, headers=admin).content == b"%PDF-1.7\nsynthetic first test document"
+    held = client.post(f"{path}/decision", headers=admin, json={
+        "submission_revision": 1, "decision": "CORRECTIONS_REQUIRED", "reason": "Upload a readable copy.",
+    })
+    assert held.status_code == 200, held.text
+    assert client.get(f"{prefix}/nominee/me", headers=nominee).json()["decisions"][0]["reason"] == (
+        "Upload a readable copy."
+    )
+    assert client.post(f"{prefix}/nominee/submit", headers=nominee).status_code == 409
+    _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\nsynthetic replacement")
+    previous = {"submission_revision": 1, "decision": "APPROVED"}
+    assert client.post(f"{path}/decision", headers=admin, json=previous).status_code == 409
+    approval = {**previous, "submission_revision": 2}
+    assert client.post(f"{path}/decision", headers=admin, json=approval).status_code == 422
+    bad_grant = {**admin, "X-Step-Up-Grant": "invalid-grant"}
+    assert client.post(f"{path}/decision", headers=bad_grant, json=approval).status_code == 403
+    pending = client.post(f"{API}/admin/country-admin/login", json=staff_login)
+    assert pending.status_code == 200
+    assert pending.json()["session_type"] == "onboarding"
+    assert pending.json()["application_status"] == "SUBMITTED"
+    nominee = {"Authorization": f"Bearer {pending.json()['onboarding_token']}"}
+    elevated = {**admin, "X-Step-Up-Grant": _approval_grant(client, admin)}
+    approved = client.post(f"{path}/decision", headers=elevated, json=approval)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "APPROVED"
+    assert len(approved.json()["decisions"]) == 2
+    assert client.post(f"{path}/decision", headers=elevated, json=approval).status_code == 409
+    assert client.get(f"{prefix}/nominee/me", headers=nominee).status_code == 401
+    assert client.post(f"{API}/admin/country-admin/login", json={**staff_login, "country_code": "AE"}).status_code == 401
+    logged_in = client.post(f"{API}/admin/country-admin/login", json=staff_login)
+    assert logged_in.status_code == 200, logged_in.text
+    assert logged_in.json()["session_type"] == "admin"
+    assert "onboarding_token" not in logged_in.json()
+    staff = {"Authorization": f"Bearer {logged_in.json()['access_token']}"}
+    assert client.get(f"{API}/admin/countries/NP/overview", headers=staff).status_code == 200
+    assert client.get(f"{API}/admin/countries/AE/overview", headers=staff).status_code == 403
+    assert client.get(f"{prefix}/applications", headers=staff).status_code == 403
+    _exercise_staff_session(client, logged_in.json()["csrf_token"])
+    with market_database.connect() as connection:
+        blob = connection.scalar(
+            text("SELECT ciphertext FROM iam.country_admin_evidence WHERE document_id = :id"), {"id": first},
+        )
+    assert blob and b"synthetic first test document" not in bytes(blob)
+
+
+def test_rejected_nominee_can_read_reason_but_needs_a_new_invitation(
+    client_and_clock: tuple[TestClient, Clock], market_database: Engine,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep a rejection terminal and invalidate the old onboarding session on reinvitation."""
+    client, _ = client_and_clock
+    monkeypatch.setattr(settings, "COUNTRY_ADMIN_DOCUMENT_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    admin = _onboarding_super_admin(client, market_database, email="rejecting-super-admin@example.com")
+    prefix = f"{API}/admin/country-admin-onboarding"
+    email = "rejected-nominee@example.com"
+    contact = {
+        "first_name": "Asha", "last_name": "Sharma", "email": email,
+        "phone_e164": "+9779801234568", "country_code": "NP",
+    }
+    initial = client.post(f"{prefix}/applications", headers=admin, json=contact)
+    assert initial.status_code == 201, initial.text
+    accepted = client.post(f"{prefix}/nominee/accept", json=_staff_setup_link(tmp_path))
+    assert accepted.status_code == 200, accepted.text
+    old = {"Authorization": f"Bearer {accepted.json()['onboarding_token']}"}
+    login_url = f"{API}/admin/country-admin/login"
+    login = {"identifier": email, "password": PASSWORD, "country_code": "NP"}
+    resumed = client.post(login_url, json=login)
+    assert resumed.status_code == 200, resumed.text
+    assert client.get(f"{prefix}/nominee/me", headers=old).status_code == 401
+    nominee = {"Authorization": f"Bearer {resumed.json()['onboarding_token']}"}
+    app_id = initial.json()["application_id"]
+    _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\nsynthetic rejected document")
+    review = client.post(f"{prefix}/applications/{app_id}/decision", headers=admin, json={
+        "decision": "REJECTED", "submission_revision": 1, "reason": "Identity could not be verified.",
+    })
+    assert review.status_code == 200, review.text
+    resumed = client.post(login_url, json=login)
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["session_type"] == "onboarding"
+    assert resumed.json()["application_status"] == "REJECTED"
+    nominee = {"Authorization": f"Bearer {resumed.json()['onboarding_token']}"}
+    rejected = client.get(f"{prefix}/nominee/me", headers=nominee).json()
+    assert rejected["status"] == "REJECTED"
+    assert rejected["decisions"][0]["reason"] == "Identity could not be verified."
+    assert client.post(f"{prefix}/nominee/submit", headers=nominee).status_code == 409
+    new_invite = client.post(f"{prefix}/applications", headers=admin, json=contact)
+    assert new_invite.status_code == 201, new_invite.text
+    assert new_invite.json()["application_id"] != app_id
+    assert client.get(f"{prefix}/nominee/me", headers=nominee).status_code == 401
+    assert client.post(login_url, json=login).status_code == 401
+
+
+def _exercise_staff_session(client: TestClient, csrf: str) -> None:
+    """Rotate and revoke the staff cookie without relying on customer cookies."""
+    path = f"{API}/admin/country-admin"
+    headers = {"Origin": settings.FRONTEND_URL, "X-CSRF-Token": csrf}
+    refreshed = client.post(f"{path}/token/refresh", headers=headers)
+    assert refreshed.status_code == 200, refreshed.text
+    credentials = refreshed.json()
+    headers["X-CSRF-Token"] = credentials["csrf_token"]
+    assert client.post(f"{path}/logout", headers=headers).status_code == 200
+    bearer = {"Authorization": f"Bearer {credentials['access_token']}"}
+    assert client.get(f"{API}/access/me", headers=bearer).status_code == 401
+
+
+def _runtime_sessions(database: Engine) -> Iterator[Session]:
+    """Run the actual onboarding endpoints under the deployment database role."""
+    with Session(database) as db:
+        event.listen(db, "after_begin", _bind_runtime_role)
+        yield db
+
+
+def _bind_runtime_role(db: Session, transaction: SessionTransaction, connection: Connection) -> None:
+    """Use the unprivileged runtime role for each request transaction."""
+    del db, transaction
+    connection.exec_driver_sql("SET LOCAL ROLE sukilo_runtime")
+
+
+def _onboarding_super_admin(
+    client: TestClient, database: Engine, *, email: str = "onboarding-super-admin@example.com",
+) -> dict[str, str]:
+    """Prepare a global administrator who can use the migrated checklists."""
+    assert _verify(client, _register(client, email, vendor=False), "REGISTER").status_code == 200
+    credentials = {"identifier": email, "password": PASSWORD}
+    path = f"{API}/admin/super-admin/login"
+    assert client.post(path, json=credentials).status_code == 401
+    with database.begin() as connection:
+        actor_id = connection.scalar(text("SELECT user_id FROM iam.user_account WHERE email = :email"), {"email": email})
+        connection.execute(text("""
+            INSERT INTO iam.user_role_assignment (assignment_id, user_id, role_id, scope_type, created_by)
+            SELECT gen_random_uuid(), :user_id, role_id, 'GLOBAL', :user_id
+            FROM iam.role WHERE code = 'SUPER_ADMIN'
+        """), {"user_id": actor_id})
+    response = client.post(path, json=credentials)
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def _staff_setup_link(outbox: Path) -> dict[str, str]:
+    """Extract the newest one-time setup link from the private test outbox."""
+    message = BytesParser(policy=policy.default).parsebytes(
+        sorted(outbox.glob("*-staff-invitation.eml"))[-1].read_bytes(),
+    )
+    link = str(message.get_payload(decode=True).decode()).splitlines()[0].removeprefix("Set your password: ")
+    params = parse_qs(urlsplit(link).fragment)
+    return {"application_id": params["application_id"][0], "invitation_token": params["invitation_token"][0],
+            "new_password": PASSWORD}
+
+
+def _submit_staff_evidence(client: TestClient, prefix: str, headers: dict[str, str], content: bytes) -> str:
+    """Upload a supported private file and freeze the current revision."""
+    uploaded = client.post(
+        f"{prefix}/nominee/documents", headers=headers, data={"document_code": "NP_NATIONAL_ID"},
+        files={"file": ("sample.pdf", content, "application/pdf")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    submitted = client.post(f"{prefix}/nominee/submit", headers=headers)
+    assert submitted.status_code == 200, submitted.text
+    return uploaded.json()["document_id"]
+
+
+def _approval_grant(client: TestClient, headers: dict[str, str]) -> str:
+    """Exchange the super administrator's step-up OTP for a scoped approval grant."""
+    action = "iam.assignment.grant"
+    response = client.post(f"{API}/auth/step-up/request", headers=headers, json={
+        "password": PASSWORD, "locale_code": "en-NP", "action_class": action,
+    })
+    assert response.status_code == 202, response.text
+    challenge = response.json()
+    verified = client.post(f"{API}/auth/otp/verify", headers=headers, json={
+        "challenge_id": challenge["challenge_id"], "code": challenge["dev_code"],
+        "purpose": "STEP_UP", "action_class": action,
+    })
+    assert verified.status_code == 200, verified.text
+    return verified.json()["grant"]
 
 
 def test_registration_resend_cannot_reset_failed_attempts(

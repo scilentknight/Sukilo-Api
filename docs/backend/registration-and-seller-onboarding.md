@@ -42,14 +42,19 @@ database. Here is the Nepal entry:
   "timezone": "Asia/Kathmandu",
   "phone_country_code": "+977",
   "status": "ACTIVE",
-  "checkout_enabled": false
+  "checkout_enabled": false,
+  "languages": [
+    {"language_code": "en", "locale_code": "en-NP", "language_name": "English", "native_name": "English", "direction": "LTR"},
+    {"language_code": "ne", "locale_code": "ne-NP", "language_name": "Nepali", "native_name": "नेपाली", "direction": "LTR"}
+  ]
 }
 ```
 
 Send `code` as `country_code` when registering. `country_id` is the UUID
 returned by the backend and is not an input for this flow. Use `phone_country_code` to
-build a complete phone number, not as the country value. The locale is the
-language/context for the request; `en-NP` and `en` are enabled for Nepal.
+build a complete phone number, not as the country value. Use `languages` for
+the language picker and send the selected `locale_code`. Nepal uses `NP` for
+the country and `ne` for Nepali. Existing locale values such as `en` remain valid.
 `checkout_enabled` does not affect signup or seller applications.
 
 ## 2. Register a customer or a seller
