@@ -94,7 +94,7 @@ def test_activation_enables_only_the_checked_country(session: Session) -> None:
     nepal_country = _approved_country(session, vendor.vendor_id, nepal)
     uae_country = _approved_country(session, vendor.vendor_id, uae)
     _assign(session, owner_id, "VENDOR_OWNER", nepal, vendor.vendor_id)
-    _assign(session, reviewer_id, "COUNTRY_OPERATIONS", nepal, None)
+    _assign(session, reviewer_id, "COUNTRY_FINANCE", nepal, None)
     service = _service(session)
     owner = _actor(owner_id)
     service.save_store(

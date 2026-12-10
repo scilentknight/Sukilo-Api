@@ -1,10 +1,10 @@
 """Describe seller application HTTP payloads."""
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, StrictBool, StringConstraints
 
 from app.modules.vendor.types import (
     AccountType,
@@ -14,6 +14,7 @@ from app.modules.vendor.types import (
     OwnerIdKind,
     StorefrontStatus,
     VendorStatus,
+    VendorStaffRole,
     VendorType,
     VerificationStatus,
 )
@@ -141,6 +142,7 @@ class ApplicationResponse(BaseModel):
     version: int
     documents: list[DocumentResponse]
     onboarding_policy_version: int | None = None
+    review_reason: str | None = Field(default=None, description="Latest reason for rejection or requested corrections.")
 
 
 class ReviewReasonRequest(BaseModel):
@@ -154,7 +156,8 @@ class InvitationCreateRequest(BaseModel):
 
     vendor_id: UUID
     country_code: str = Field(min_length=2, max_length=2)
-    email: str = Field(min_length=3, max_length=320)
+    email: EmailStr
+    role_code: VendorStaffRole = Field(description="Vendor staff role applied only after owner approval.")
 
 
 class InvitationResponse(BaseModel):
@@ -163,6 +166,35 @@ class InvitationResponse(BaseModel):
     invitation_id: UUID
     expires_at: datetime
     token: str
+
+
+class VendorStaffApplicationResponse(BaseModel):
+    """Return a vendor staff application without including private file keys."""
+
+    invitation_id: UUID
+    vendor_id: UUID
+    country_id: UUID
+    email: EmailStr
+    staff_role_code: VendorStaffRole
+    review_status: str
+    review_reason: str | None
+    submission_revision: int
+    has_evidence: bool
+
+
+class VendorStaffReviewRequest(BaseModel):
+    """Record the owner's decision on a submitted application."""
+
+    decision: Literal["APPROVED", "CORRECTIONS_REQUIRED", "REJECTED"]
+    submission_revision: int = Field(ge=1, description="Submitted revision reviewed by the owner.")
+    reason: str | None = Field(default=None, min_length=1, max_length=500)
+
+
+class ChangeVendorStaffRoleRequest(BaseModel):
+    """Replace the role of approved staff in the original vendor and country."""
+
+    role_code: VendorStaffRole
+    reason: str = Field(min_length=1, max_length=255)
 
 
 class InvitationAcceptRequest(BaseModel):

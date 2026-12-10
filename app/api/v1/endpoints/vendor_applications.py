@@ -237,7 +237,13 @@ def read_document(
 @router.get(
     "/applications/{vendor_country_id}/documents/{vendor_document_id}/content",
     response_class=Response,
-    responses={200: {"content": {"application/octet-stream": {}}}},
+    responses={200: {
+        "description": "Original file as an attachment, with its detected format when recognized.",
+        "content": {
+            media_type: {"schema": {"type": "string", "format": "binary"}}
+            for media_type in ("application/pdf", "image/jpeg", "image/png", "application/octet-stream")
+        },
+    }},
 )
 def download_document(
     vendor_country_id: UUID,
@@ -250,14 +256,26 @@ def download_document(
     data = commit_vendor(
         db, lambda: service.download_document(context, vendor_country_id, vendor_document_id),
     )
+    media_type, extension = _download_format(data)
     return Response(
-        content=data, media_type="application/octet-stream",
+        content=data, media_type=media_type,
         headers={
             **_PRIVATE_HEADERS,
-            "Content-Disposition": f'attachment; filename="seller-document-{vendor_document_id}.bin"',
+            "Content-Disposition": f'attachment; filename="seller-document-{vendor_document_id}.{extension}"',
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+def _download_format(content: bytes) -> tuple[str, str]:
+    for signature, media_type, extension in (
+        (b"%PDF-", "application/pdf", "pdf"),
+        (b"\x89PNG\r\n\x1a\n", "image/png", "png"),
+        (b"\xff\xd8\xff", "image/jpeg", "jpg"),
+    ):
+        if content.startswith(signature):
+            return media_type, extension
+    return "application/octet-stream", "bin"
 
 
 def _application_response(view: ApplicationView) -> ApplicationResponse:
@@ -277,6 +295,7 @@ def _application_response(view: ApplicationView) -> ApplicationResponse:
         version=view.version,
         documents=[_document_response(document) for document in view.documents],
         onboarding_policy_version=view.onboarding_policy_version,
+        review_reason=view.review_reason,
     )
 
 

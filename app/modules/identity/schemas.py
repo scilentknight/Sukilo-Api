@@ -187,18 +187,17 @@ class OtpVerifyResponse(BaseModel):
     grant: str | None = None
 
 
-class LoginRequest(BaseModel):
-    """Validate password login input."""
+class PasswordLoginRequest(BaseModel):
+    """Validate credentials and optional device metadata without a market."""
 
     model_config = ConfigDict(json_schema_extra={"example": {
-        "identifier": "buyer@example.com", "password": "<your password>", "country_code": "NP",
+        "identifier": "admin@example.com", "password": "<your password>",
     }})
 
     identifier: str = Field(
         min_length=3, max_length=320, description="Registered email address or verified phone number.",
     )
     password: str = Field(min_length=1, max_length=128)
-    country_code: MarketCode
     device_id: Annotated[DeviceMetadata, Field(
         max_length=128, description="Optional opaque ID generated and reused by the client.",
     )] | None = None
@@ -216,6 +215,16 @@ class LoginRequest(BaseModel):
             raise ValueError(
                 "Enter your registered email address or a verified phone with its dialing code.",
             ) from exc
+
+
+class LoginRequest(PasswordLoginRequest):
+    """Validate sign-in to a market-scoped portal."""
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "identifier": "buyer@example.com", "password": "<your password>", "country_code": "NP",
+    }})
+
+    country_code: MarketCode
 
 
 class AccessTokenResponse(BaseModel):

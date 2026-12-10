@@ -26,6 +26,15 @@ class SecurityNotification:
     locale_code: str
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class StaffInvitationNotification:
+    """Carry one time-limited password setup link to the mail adapter."""
+
+    destination: str
+    setup_url: str
+    vendor_staff: bool = False
+
+
 class NotificationSender(Protocol):
     """Deliver authentication and account security notifications."""
 

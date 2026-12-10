@@ -25,6 +25,7 @@ from app.modules.vendor.applications import VendorApplicationService
 from app.modules.vendor.document_storage import DatabaseDocumentStorage
 from app.modules.vendor.errors import VendorServiceError
 from app.modules.vendor.invitations import VendorInvitationService
+from app.modules.vendor.models.private_document_file import PrivateStaffProof
 from app.modules.vendor.onboarding_policy import SellerPolicyService
 from app.modules.vendor.repository import VendorRepository
 from app.modules.vendor.reviews import VendorReviewService
@@ -130,6 +131,9 @@ def get_invitation_service(
         AssignmentVendorAuthorizer(db, builder.clock),
         SessionVendorRoleGranter(db),
         builder.clock,
+        storage=DatabaseDocumentStorage(
+            db, settings.VENDOR_DOCUMENT_ENCRYPTION_KEY, require_encryption=True, file_model=PrivateStaffProof,
+        ),
     )
 
 

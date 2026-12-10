@@ -42,10 +42,11 @@ class OtpPurpose(StrEnum):
 
 
 class AuthPortal(StrEnum):
-    """Distinguish independent customer and vendor identities and workflows."""
+    """Distinguish independent customer, seller, and staff identities."""
 
     CUSTOMER = "customer"
     VENDOR = "vendor"
+    STAFF = "staff"
 
     @property
     def registration_purpose(self) -> OtpPurpose:

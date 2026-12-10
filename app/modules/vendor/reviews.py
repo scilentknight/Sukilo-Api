@@ -18,6 +18,10 @@ from app.modules.vendor.types import MemberStatus, OnboardingStatus, VendorStatu
 from app.ports.audit import AuditEventInput, AuditWriter, NoOpAuditWriter
 from app.ports.country import CountryReader
 
+VENDOR_APPROVAL_ACTION = "vendor.application.approve"
+VENDOR_REJECTION_ACTION = "vendor.application.reject"
+VENDOR_REQUEST_INFO_ACTION = "vendor.application.review"
+
 _DECIDABLE = frozenset({OnboardingStatus.SUBMITTED, OnboardingStatus.REVIEW})
 
 
@@ -102,17 +106,17 @@ class VendorReviewService:
     ) -> ApplicationView:
         """Approve one application and grant its owner badge."""
         self._require_audit()
-        self.consume_step_up(step_up_token, actor, "vendor.application.approve")
-        country = self._lock_decidable(vendor_country_id)
+        self.consume_step_up(step_up_token, actor, VENDOR_APPROVAL_ACTION)
+        country = self._lock_decidable(actor, vendor_country_id, "vendor.application.approve")
         vendor = self._vendor(country.vendor_id)
         self._deny_self(actor, vendor.created_by_user_id)
-        self._require_review_permission(actor, "vendor.application.approve", country)
         now = self.clock()
         self._require_current_evidence(country, vendor, now)
         applicant = self.accounts.get_by_id(vendor.created_by_user_id, for_update=True)
         if applicant is None or getattr(applicant, "status", None) != AccountStatus.ACTIVE:
             raise VendorServiceError(403, "Applicant account cannot be approved.")
         country.onboarding_status = OnboardingStatus.APPROVED
+        country.review_reason = None
         country.approved_at = now
         country.approved_by = actor.user_id
         country.selling_enabled = False
@@ -179,11 +183,11 @@ class VendorReviewService:
         cleaned = reason.strip()
         if not cleaned:
             raise VendorServiceError(422, "Rejection reason is required.")
-        self.consume_step_up(step_up_token, actor, "vendor.application.reject")
-        country = self._lock_decidable(vendor_country_id)
+        self.consume_step_up(step_up_token, actor, VENDOR_REJECTION_ACTION)
+        country = self._lock_decidable(actor, vendor_country_id, "vendor.application.approve")
         vendor = self._vendor(country.vendor_id)
-        self._require_review_permission(actor, "vendor.application.approve", country)
         country.onboarding_status = OnboardingStatus.REJECTED
+        country.review_reason = cleaned
         country.version += 1
         self._stage(
             actor,
@@ -208,11 +212,11 @@ class VendorReviewService:
         cleaned = reason.strip()
         if not cleaned:
             raise VendorServiceError(422, "Review reason is required.")
-        self.consume_step_up(step_up_token, actor, "vendor.application.review")
-        country = self._lock_decidable(vendor_country_id)
+        self.consume_step_up(step_up_token, actor, VENDOR_REQUEST_INFO_ACTION)
+        country = self._lock_decidable(actor, vendor_country_id, "vendor.application.review")
         vendor = self._vendor(country.vendor_id)
-        self._require_review_permission(actor, "vendor.application.review", country)
         country.onboarding_status = OnboardingStatus.REVIEW
+        country.review_reason = cleaned
         country.version += 1
         self._stage(
             actor,
@@ -229,11 +233,12 @@ class VendorReviewService:
         if isinstance(self.audit, NoOpAuditWriter) and not self.allow_noop_audit:
             raise VendorServiceError(503, "Audit writer is unavailable.")
 
-    def _lock_decidable(self, vendor_country_id: UUID):
+    def _lock_decidable(self, actor: AuthContext, vendor_country_id: UUID, permission: str) -> VendorCountry:
         """Lock an application that is waiting for a decision."""
         country = self.repository.get_country(vendor_country_id, for_update=True)
         if country is None:
             raise VendorServiceError(404, "Application is unavailable.")
+        self._require_review_permission(actor, permission, country)
         if country.onboarding_status not in _DECIDABLE:
             raise VendorServiceError(409, "Application cannot be decided.")
         return country
@@ -294,6 +299,7 @@ def _queue_view(vendor, country) -> ApplicationView:
         vendor_type=vendor.vendor_type,
         vendor_status=vendor.status,
         onboarding_status=country.onboarding_status,
+        review_reason=country.review_reason,
         selling_enabled=country.selling_enabled,
         payout_enabled=country.payout_enabled,
         version=country.version,
