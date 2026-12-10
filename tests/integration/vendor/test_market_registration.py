@@ -7,7 +7,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from cryptography.fernet import Fernet
@@ -317,6 +317,18 @@ def test_admin_onboarding_requires_an_active_policy_and_super_admin(
         """), {"user_id": user_id})
 
 
+def test_super_admin_country_list_resolves_persisted_markets(
+    client_and_clock: tuple[TestClient, Clock], market_database: Engine,
+) -> None:
+    """Resolve dashboard market codes using the request's database session."""
+    client, _ = client_and_clock
+    headers = _onboarding_super_admin(client, market_database, email="markets-super-admin@example.com")
+    response = client.get(f"{API}/admin/countries", headers=headers)
+    assert response.status_code == 200, response.text
+    nepal = next(country for country in response.json() if country["code"] == "NP")
+    assert nepal["applications"] >= 1
+
+
 def test_country_admin_dashboard_cannot_read_other_markets_or_global_data(
     client_and_clock: tuple[TestClient, Clock], market_database: Engine,
 ) -> None:
@@ -327,6 +339,119 @@ def test_country_admin_dashboard_cannot_read_other_markets_or_global_data(
     assert _verify(client, signup, "REGISTER").status_code == 200
     headers = _login(client, email)
     user_id = client.get(f"{API}/me", headers=headers).json()["user_id"]
+    _assign_nepal_admin(market_database, user_id)
+    def runtime_db() -> Iterator[Session]:
+        """Check country dashboards and catalog routes under the runtime role."""
+        yield from _runtime_sessions(market_database)
+    client.app.dependency_overrides[get_db] = runtime_db
+    nepal = client.get(f"{API}/admin/countries/NP/overview", headers=headers)
+    assert nepal.status_code == 200, nepal.text
+    assert nepal.json()["code"] == "NP"
+    assert nepal.json()["applications"] >= 1
+    assert client.get(f"{API}/admin/countries/AE/overview", headers=headers).status_code == 403
+    assert client.get(f"{API}/admin/overview", headers=headers).status_code == 403
+    assert client.get(f"{API}/admin/customers", headers=headers).status_code == 403
+    for path in ("vendors", "vendor-applications", "catalog/products", "catalog/offers", "catalog/categories",
+                 "catalog/brands", f"vendors/{LEGACY_VENDOR_ID}"):
+        url = f"{API}/admin/{path}"
+        assert client.get(url, headers=headers).status_code == 403
+        assert client.get(url, params={"country_code": "AE"}, headers=headers).status_code == 403
+        response = client.get(url, params={"country_code": "NP"}, headers=headers)
+        assert response.status_code == 200, response.text
+        if path == "vendors":
+            assert response.headers["Cache-Control"] == "no-store"
+            seller = next(item for item in response.json()["items"] if item["vendor_id"] == str(LEGACY_VENDOR_ID))
+            assert seller["owner_email"] == "legacy-owner@example.com"
+            assert seller["owner_email_masked"] != seller["owner_email"]
+        if path == f"vendors/{LEGACY_VENDOR_ID}":
+            assert "owner_email" not in response.json()
+    _exercise_country_catalog_review(client, market_database, headers, user_id)
+
+
+def _exercise_country_catalog_review(
+    client: TestClient, database: Engine, reviewer: dict[str, str], user_id: str,
+) -> None:
+    """Moderate the Nepal submission of a product without changing UAE moderation."""
+    identifiers = {"product": uuid4(), "brand": uuid4(), "category": uuid4(), "owner": user_id}
+    with database.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO catalog.category (category_id, code) VALUES (:category, 'market-admin-test')
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO catalog.brand (brand_id, name) VALUES (:brand, 'Market Admin Test')
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO catalog.product (product_id, brand_id, category_id, created_by)
+            VALUES (:product, :brand, :category, :owner)
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO catalog.product_country (product_id, country_id)
+            SELECT :product, country_id FROM market.country WHERE code IN ('NP', 'AE')
+        """), identifiers)
+    query = client.get(f"{API}/admin/catalog/products", params={"country_code": "NP"}, headers=reviewer)
+    assert query.status_code == 200, query.text
+    product = next(item for item in query.json()["items"] if item["product_id"] == str(identifiers["product"]))
+    assert [country["country_code"] for country in product["countries"]] == ["NP"]
+    elevated = {**reviewer, "X-Step-Up-Grant": _approval_grant(client, reviewer, "catalog.product.moderate")}
+    url = f"{API}/catalog/products/{identifiers['product']}/moderate"
+    assert client.post(url, json={"country_code": "AE", "decision": "APPROVED"}, headers=elevated).status_code == 403
+    approved = client.post(url, json={"country_code": "NP", "decision": "APPROVED"}, headers=elevated)
+    assert approved.status_code == 200, approved.text
+    with database.connect() as connection:
+        rows = connection.execute(text("""
+            SELECT code, moderation_status FROM catalog.product_country
+            JOIN market.country USING (country_id) WHERE product_id = :product
+        """), identifiers)
+        assert {code: status for code, status in rows} == {"NP": "APPROVED", "AE": "PENDING"}
+    _exercise_country_offer_publication(client, database, reviewer, identifiers)
+
+
+def _exercise_country_offer_publication(
+    client: TestClient, database: Engine, reviewer: dict[str, str], product: dict[str, UUID | str],
+) -> None:
+    """Publish an eligible offer without vendor membership or foreign-market access."""
+    identifiers = {**product, **{key: uuid4() for key in ("vendor", "store", "sku", "offer")}}
+    with database.begin() as connection:
+        identifiers["country"] = connection.scalar(text("SELECT country_id FROM market.country WHERE code = 'NP'"))
+        connection.execute(text("""
+            INSERT INTO vendor.vendor
+                (vendor_id, legal_name, display_name, vendor_type, registration_country_id, created_by_user_id)
+            VALUES (:vendor, 'Catalog Test', 'Catalog Test', 'COMPANY', :country, :owner)
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO vendor.vendor_country
+                (vendor_country_id, vendor_id, country_id, onboarding_status, selling_enabled, approved_at, approved_by)
+            VALUES (gen_random_uuid(), :vendor, :country, 'APPROVED', true, now(), :owner)
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO vendor.store (store_id, vendor_id, country_id, slug)
+            VALUES (:store, :vendor, :country, 'catalog-test')
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO catalog.category_country (category_id, country_id, enabled)
+            VALUES (:category, :country, true)
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO catalog.sku (sku_id, product_id, sku_code) VALUES (:sku, :product, 'TEST')
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO catalog.seller_offer (offer_id, vendor_id, store_id, sku_id, seller_sku)
+            VALUES (:offer, :vendor, :store, :sku, 'TEST')
+        """), identifiers)
+        connection.execute(text("""
+            INSERT INTO catalog.offer_country (offer_id, country_id, currency_code, list_price)
+            VALUES (:offer, :country, 'NPR', 500)
+        """), identifiers)
+    elevated = {**reviewer, "X-Step-Up-Grant": _approval_grant(client, reviewer, "catalog.offer.publish")}
+    url = f"{API}/catalog/offers/{identifiers['offer']}/publish"
+    assert client.post(url, json={"country_code": "AE"}, headers=elevated).status_code in (403, 404)
+    published = client.post(url, json={"country_code": "NP"}, headers=elevated)
+    assert published.status_code == 200, published.text
+    assert published.json()["publication_status"] == "PUBLISHED"
+
+
+def _assign_nepal_admin(market_database: Engine, user_id: str) -> None:
+    """Assign the existing Country Admin role to a test account in Nepal."""
     with market_database.begin() as connection:
         connection.execute(text("""
             INSERT INTO iam.user_role_assignment (
@@ -337,13 +462,6 @@ def test_country_admin_dashboard_cannot_read_other_markets_or_global_data(
             FROM iam.role AS role CROSS JOIN market.country AS country
             WHERE role.code = 'COUNTRY_ADMIN' AND country.code = 'NP'
         """), {"user_id": user_id})
-    nepal = client.get(f"{API}/admin/countries/NP/overview", headers=headers)
-    assert nepal.status_code == 200, nepal.text
-    assert nepal.json()["code"] == "NP"
-    assert nepal.json()["applications"] >= 1
-    assert client.get(f"{API}/admin/countries/AE/overview", headers=headers).status_code == 403
-    assert client.get(f"{API}/admin/overview", headers=headers).status_code == 403
-    assert client.get(f"{API}/admin/customers", headers=headers).status_code == 403
 
 
 def test_country_admin_invitation_review_and_scoped_login(
@@ -435,6 +553,8 @@ def test_country_admin_invitation_review_and_scoped_login(
     assert client.get(f"{API}/admin/countries/NP/overview", headers=staff).status_code == 200
     assert client.get(f"{API}/admin/countries/AE/overview", headers=staff).status_code == 403
     assert client.get(f"{prefix}/applications", headers=staff).status_code == 403
+    operations = _exercise_country_staff_onboarding(client, staff, admin, tmp_path)
+    _exercise_country_staff_seller_reviews(client, operations)
     _exercise_staff_session(client, logged_in.json()["csrf_token"])
     with market_database.connect() as connection:
         blob = connection.scalar(
@@ -443,11 +563,19 @@ def test_country_admin_invitation_review_and_scoped_login(
     assert blob and b"synthetic first test document" not in bytes(blob)
 
 
-def test_rejected_nominee_can_read_reason_but_needs_a_new_invitation(
+def _exercise_country_staff_seller_reviews(client: TestClient, operations: dict[str, str]) -> None:
+    """Allow seller reviews only within the assigned market under the runtime role."""
+    reviews = f"{API}/vendor/reviews"
+    assert client.get(reviews, params={"country_code": "AE"}, headers=operations).status_code == 403
+    available = client.get(reviews, params={"country_code": "NP"}, headers=operations)
+    assert available.status_code == 200, available.text
+
+
+def test_rejected_nominee_can_resubmit_or_receive_a_new_invitation(
     client_and_clock: tuple[TestClient, Clock], market_database: Engine,
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep a rejection terminal and invalidate the old onboarding session on reinvitation."""
+    """Require corrected evidence and invalidate the old session on reinvitation."""
     client, _ = client_and_clock
     monkeypatch.setattr(settings, "COUNTRY_ADMIN_DOCUMENT_ENCRYPTION_KEY", Fernet.generate_key().decode())
     admin = _onboarding_super_admin(client, market_database, email="rejecting-super-admin@example.com")
@@ -483,11 +611,73 @@ def test_rejected_nominee_can_read_reason_but_needs_a_new_invitation(
     assert rejected["status"] == "REJECTED"
     assert rejected["decisions"][0]["reason"] == "Identity could not be verified."
     assert client.post(f"{prefix}/nominee/submit", headers=nominee).status_code == 409
+    _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\ncorrected evidence after rejection")
+    assert client.get(f"{prefix}/nominee/me", headers=nominee).json()["submission_revision"] == 2
+    second_review = client.post(f"{prefix}/applications/{app_id}/decision", headers=admin, json={
+        "decision": "REJECTED", "submission_revision": 2, "reason": "Identity is still unreadable.",
+    })
+    assert second_review.status_code == 200, second_review.text
     new_invite = client.post(f"{prefix}/applications", headers=admin, json=contact)
     assert new_invite.status_code == 201, new_invite.text
     assert new_invite.json()["application_id"] != app_id
     assert client.get(f"{prefix}/nominee/me", headers=nominee).status_code == 401
     assert client.post(login_url, json=login).status_code == 401
+
+
+def _exercise_country_staff_onboarding(
+    client: TestClient, manager: dict[str, str], super_admin: dict[str, str], outbox: Path,
+) -> dict[str, str]:
+    """Keep delegated Country Operations onboarding scoped and isolated."""
+    email = "country-operations@example.com"
+    admin = f"{API}/admin"
+    nominee_url = f"{admin}/country-admin-onboarding/nominee"
+    review_url = f"{admin}/countries/NP/staff/applications"
+    contact = {"first_name": "Asha", "last_name": "Test", "email": email, "phone_e164": "+9779801234561"}
+    assert client.post(review_url.replace("/NP/", "/AE/"), json=contact, headers=manager).status_code == 403
+    assert client.post(review_url, json={**contact, "role_code": "COUNTRY_ADMIN"}, headers=manager).status_code == 422
+    invited = client.post(review_url, json=contact, headers=manager)
+    assert invited.status_code == 201, invited.text
+    row = invited.json()
+    assert row["role_code"] == "COUNTRY_OPERATIONS"
+    path = f"{review_url}/{row['application_id']}"
+    assert client.get(f"{admin}/country-admin-onboarding/applications/{row['application_id']}",
+                      headers=super_admin).status_code == 404
+    assert client.get(review_url, headers=manager).json()[0]["application_id"] == row["application_id"]
+    accepted = client.post(f"{nominee_url}/accept", json=_staff_setup_link(outbox))
+    assert accepted.status_code == 200, accepted.text
+    login_url = f"{admin}/country-admin/login"
+    credentials = {"identifier": email, "password": PASSWORD, "country_code": "NP"}
+    pending = client.post(login_url, json=credentials)
+    assert pending.status_code == 200, pending.text
+    nominee = {"Authorization": f"Bearer {pending.json()['onboarding_token']}"}
+    document = _submit_staff_evidence(client, f"{admin}/country-admin-onboarding", nominee, b"%PDF-1.7\nstaff")
+    assert client.get(f"{path}/documents/{document}", headers=manager).content == b"%PDF-1.7\nstaff"
+    approval = {"decision": "APPROVED", "submission_revision": 1}
+    assert client.post(f"{path}/decision", json=approval, headers=manager).status_code == 422
+    corrections = client.post(f"{path}/decision", headers=manager, json={
+        "decision": "CORRECTIONS_REQUIRED", "submission_revision": 1, "reason": "Upload a readable copy.",
+    })
+    assert corrections.status_code == 200, corrections.text
+    assert client.get(f"{nominee_url}/me", headers=nominee).json()["status"] == "CORRECTIONS_REQUIRED"
+    _submit_staff_evidence(client, f"{admin}/country-admin-onboarding", nominee, b"%PDF-1.7\ncorrected staff")
+    approval["submission_revision"] = 2
+    elevated = {**manager, "X-Step-Up-Grant": _approval_grant(client, manager)}
+    approved = client.post(f"{path}/decision", json=approval, headers=elevated)
+    assert approved.status_code == 200, approved.text
+    assert client.get(f"{nominee_url}/me", headers=nominee).status_code == 401
+    assert client.post(login_url, json={**credentials, "country_code": "AE"}).status_code == 401
+    with TestClient(client.app, base_url="https://testserver", client=("198.51.100.40", 50000)) as staff_client:
+        signed_in = staff_client.post(login_url, json=credentials)
+        assert signed_in.status_code == 200, signed_in.text
+        assert signed_in.json()["role_code"] == "COUNTRY_OPERATIONS"
+        operations = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+        assert staff_client.get(review_url, headers=operations).status_code == 403
+        assert staff_client.get(f"{admin}/countries/NP/overview", headers=operations).status_code == 403
+        assert staff_client.get(f"{API}/access/me", headers=operations).json()["roles"] == ["COUNTRY_OPERATIONS"]
+        refresh_headers = {"Origin": settings.FRONTEND_URL, "X-CSRF-Token": signed_in.json()["csrf_token"]}
+        refreshed = staff_client.post(f"{admin}/country-admin/token/refresh", headers=refresh_headers)
+        assert refreshed.status_code == 200, refreshed.text
+        return {"Authorization": f"Bearer {refreshed.json()['access_token']}"}
 
 
 def _exercise_staff_session(client: TestClient, csrf: str) -> None:
@@ -559,9 +749,10 @@ def _submit_staff_evidence(client: TestClient, prefix: str, headers: dict[str, s
     return uploaded.json()["document_id"]
 
 
-def _approval_grant(client: TestClient, headers: dict[str, str]) -> str:
-    """Exchange the super administrator's step-up OTP for a scoped approval grant."""
-    action = "iam.assignment.grant"
+def _approval_grant(
+    client: TestClient, headers: dict[str, str], action: str = "iam.assignment.grant",
+) -> str:
+    """Exchange an administrator's OTP for a scoped approval grant."""
     response = client.post(f"{API}/auth/step-up/request", headers=headers, json={
         "password": PASSWORD, "locale_code": "en-NP", "action_class": action,
     })
@@ -670,6 +861,33 @@ def test_seller_and_customer_credentials_are_independent(
     assert client.get(API + "/me", headers=buyer_headers).status_code == 200
     assert _login(client, email)
     assert _login(client, email, new_password, vendor=True)
+
+
+def test_portal_session_management_is_account_owned(
+    client_and_clock: tuple[TestClient, Clock], market_database: Engine,
+) -> None:
+    """List and revoke only the caller's sessions using the correct portal."""
+    client, _ = client_and_clock
+    admin = _onboarding_super_admin(client, market_database, email="session-admin@example.com")
+    email = "session-vendor@example.com"
+    assert _verify(client, _register(client, email, vendor=True), "REGISTER", vendor=True).status_code == 200
+    seller = _login(client, email, vendor=True)
+    second_seller = _login(client, email, vendor=True)
+    vendor_sessions = f"{API}/vendor/sessions"
+    super_sessions = f"{API}/admin/super-admin/sessions"
+    admin_id = client.get(super_sessions, headers=admin).json()[0]["session_id"]
+    assert client.get(super_sessions, headers=seller).status_code == 403
+    assert client.get(vendor_sessions, headers=admin).status_code == 403
+    assert client.delete(f"{vendor_sessions}/{admin_id}", headers=seller).status_code == 404
+    entries = client.get(vendor_sessions, headers=seller).json()
+    assert len(entries) == 2
+    other_id = next(entry["session_id"] for entry in entries if not entry["is_current"])
+    assert client.delete(f"{vendor_sessions}/{other_id}", headers=seller).status_code == 200
+    assert client.get(vendor_sessions, headers=second_seller).status_code == 401
+    assert client.post(f"{vendor_sessions}/revoke-all", headers=seller, json={}).status_code == 200
+    assert client.get(vendor_sessions, headers=seller).status_code == 401
+    assert client.post(f"{super_sessions}/revoke-all", headers=admin, json={}).status_code == 200
+    assert client.get(super_sessions, headers=admin).status_code == 401
 
 
 def test_browser_sessions_refresh_and_log_out_independently(
@@ -797,6 +1015,42 @@ def test_company_application_enforces_private_country_policy(
     with market_database.connect() as connection:
         stored = connection.execute(text("SELECT content, encrypted FROM vendor.private_document_file")).all()
         assert stored and all(row.encrypted and bytes(row.content) != sample for row in stored)
+    _exercise_seller_rejection_and_resubmission(client, market_database, headers, application["vendor_country_id"])
+
+
+def _exercise_seller_rejection_and_resubmission(
+    client: TestClient, database: Engine, seller: dict[str, str], application_id: str,
+) -> None:
+    """Confirm a Country Admin can reject, then approve a corrected application at runtime."""
+    email = "seller-review-admin@example.com"
+    assert _verify(client, _register(client, email, vendor=False), "REGISTER").status_code == 200
+    reviewer = _login(client, email)
+    _assign_nepal_admin(database, client.get(f"{API}/me", headers=reviewer).json()["user_id"])
+    def runtime_db() -> Iterator[Session]:
+        """Use the restricted deployment role for seller operations."""
+        yield from _runtime_sessions(database)
+    client.app.dependency_overrides[get_db] = runtime_db
+    review_path = f"{API}/vendor/reviews/{application_id}"
+    seller_path = f"{API}/vendor/applications/{application_id}"
+    reason = "Provide a complete business address."
+    reject_headers = {**reviewer, "X-Step-Up-Grant": _approval_grant(client, reviewer, "vendor.application.reject")}
+    decision = client.post(f"{review_path}/reject", headers=reject_headers, json={"reason": reason})
+    assert decision.status_code == 200, decision.text
+    details = client.get(seller_path, headers=seller).json()
+    assert details["review_reason"] == reason
+    updated = client.put(f"{seller_path}/business-details", headers=seller, json={
+        "expected_version": details["version"], "business_address": "Corrected address, Kathmandu, Nepal",
+        "business_registration_no": "DEMO-REG-1", "tax_registration_no": "DEMO-PAN-1",
+        "vat_registration_no": "DEMO-VAT-1",
+    })
+    assert updated.status_code == 200, updated.text
+    submitted = client.post(f"{seller_path}/submit", headers=seller, json={"terms_version": "dev-1", "policy_version": 1})
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["review_reason"] is None
+    approve_headers = {**reviewer, "X-Step-Up-Grant": _approval_grant(client, reviewer, "vendor.application.approve")}
+    decision = client.post(f"{review_path}/approve", headers=approve_headers)
+    assert decision.status_code == 200, decision.text
+    assert decision.json()["onboarding_status"] == "APPROVED"
 
 
 @pytest.mark.parametrize("vat_registered", [False, True])

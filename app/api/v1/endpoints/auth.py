@@ -313,17 +313,33 @@ def _resend_otp(
 
 
 @router.post(
-    "/otp/verify", response_model=OtpVerifyResponse,
+    "/otp/verify", response_model=OtpVerifyResponse, summary="Verify a one-time code",
     responses={**_OTP_VERIFY_RESPONSES, 401: {"description": "Authorize first for protected OTP purposes."}},
     openapi_extra={"security": [{}]},
 )
 def verify_otp(
-    payload: Annotated[OtpVerifyRequest, Body(openapi_examples=OTP_EXAMPLES)],
+    payload: Annotated[OtpVerifyRequest, Body(openapi_examples={
+        **OTP_EXAMPLES,
+        "country_admin_approval": {
+            "summary": "Verify a step-up code for Country Admin approval",
+            "value": {
+                **OTP_EXAMPLES["register"]["value"],
+                "purpose": "STEP_UP",
+                "action_class": "iam.assignment.grant",
+            },
+        },
+    })],
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
     credentials: Annotated[HTTPAuthorizationCredentials | None, Security(_bearer_auth)],
 ) -> OtpVerifyResponse:
-    """Verify a customer OTP. `REGISTER` activates the account; `RESET` returns a grant. Authorize for account actions such as step-up or identifier change."""
+    """Verify a code for customer registration, password recovery, or a protected action.
+
+    Swagger starts with the vendor approval example. Choose a different example
+    for registration, password recovery, or another protected action.
+    For `STEP_UP`, use the session that requested the code and include its
+    `action_class`. Send the returned `grant` in `X-Step-Up-Grant`.
+    """
     return _verify_code(payload, db, application, credentials, AuthPortal.CUSTOMER)
 
 
@@ -632,6 +648,7 @@ def _reset_password(
 
 @router.post(
     "/step-up/request",
+    summary="Request a step-up code",
     response_model=ChallengeAcceptedResponse,
     response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
@@ -642,7 +659,13 @@ def request_step_up(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> ChallengeAcceptedResponse:
-    """Request session-bound step-up authentication."""
+    """Confirm your password and send a one-time code to your account email.
+
+    Select the Swagger request example for your action and replace the example
+    password with your own. For Country Admin approval, sign in as Super Admin.
+    Verify the returned `challenge_id` at `POST /api/v1/auth/otp/verify` with
+    purpose `STEP_UP` and the same `action_class`.
+    """
     clear_development_code()
     try:
         challenge_id = application.request_step_up(
@@ -776,7 +799,26 @@ def _logout(
     return MessageResponse(message="Signed out.")
 
 
-@router.get("/sessions", response_model=list[SessionResponse])
+def require_session_portal(application: IdentityApplication, context: AuthContext, portal: AuthPortal) -> None:
+    """Keep session controls on the account's own portal."""
+    account = application.accounts.get_by_id(context.user_id)
+    if account is None or account.portal != portal:
+        raise HTTPException(403, "Use your account's sign-in portal to manage sessions.")
+
+
+def _session_portal_dependency(portal: AuthPortal) -> Callable[..., None]:
+    def authorize(
+        context: Annotated[AuthContext, Depends(get_auth_context)],
+        application: Annotated[IdentityApplication, Depends(get_identity_application)],
+    ) -> None:
+        require_session_portal(application, context, portal)
+    return authorize
+
+
+_customer_session_access = Depends(_session_portal_dependency(AuthPortal.CUSTOMER))
+
+
+@router.get("/sessions", response_model=list[SessionResponse], dependencies=[_customer_session_access])
 def list_sessions(
     context: Annotated[AuthContext, Depends(get_auth_context)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
@@ -796,7 +838,7 @@ def list_sessions(
     ]
 
 
-@router.delete("/sessions/{session_id}", response_model=MessageResponse)
+@router.delete("/sessions/{session_id}", response_model=MessageResponse, dependencies=[_customer_session_access])
 def revoke_session(
     session_id: UUID,
     context: Annotated[AuthContext, Depends(get_auth_context)],
@@ -813,7 +855,7 @@ def revoke_session(
         raise HTTPException(status_code=404, detail="Session is unavailable.") from exc
 
 
-@router.post("/sessions/revoke-all", response_model=MessageResponse)
+@router.post("/sessions/revoke-all", response_model=MessageResponse, dependencies=[_customer_session_access])
 def revoke_all_sessions(
     payload: RevokeAllRequest,
     response: Response,
@@ -821,7 +863,14 @@ def revoke_all_sessions(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> MessageResponse:
-    """Revoke all owned sessions and invalidate prior access tokens."""
+    """Revoke owned sessions. If keeping the current session, refresh its access token afterward."""
+    return _revoke_all_sessions(payload, response, context, db, application)
+
+
+def _revoke_all_sessions(
+    payload: RevokeAllRequest, response: Response, context: AuthContext,
+    db: Session, application: IdentityApplication, *, super_admin: bool = False,
+) -> MessageResponse:
     portal = application.sessions.revoke_all(
         context.user_id,
         current_session_id=context.session_id,
@@ -829,8 +878,38 @@ def revoke_all_sessions(
     )
     db.commit()
     if not payload.keep_current:
-        _clear_session_cookies(response, portal)
+        _clear_session_cookies(response, portal, super_admin=super_admin)
     return MessageResponse(message="Sessions revoked.")
+
+
+def register_session_routes(
+    target: APIRouter, prefix: str, authorize: Callable[..., object], *, super_admin: bool = False,
+) -> None:
+    """Expose the same account-owned session operations in another portal."""
+    dependencies = [Depends(authorize)]
+    target.add_api_route(
+        f"{prefix}/sessions", list_sessions, methods=["GET"],
+        response_model=list[SessionResponse], dependencies=dependencies,
+    )
+    target.add_api_route(
+        f"{prefix}/sessions/{{session_id}}", revoke_session, methods=["DELETE"],
+        response_model=MessageResponse, dependencies=dependencies,
+    )
+    def revoke_portal_sessions(
+        payload: RevokeAllRequest, response: Response,
+        context: Annotated[AuthContext, Depends(get_auth_context)],
+        db: Annotated[Session, Depends(get_db)],
+        application: Annotated[IdentityApplication, Depends(get_identity_application)],
+    ) -> MessageResponse:
+        """Revoke owned sessions. If keeping the current session, refresh its access token afterward."""
+        return _revoke_all_sessions(payload, response, context, db, application, super_admin=super_admin)
+    target.add_api_route(
+        f"{prefix}/sessions/revoke-all", revoke_portal_sessions, methods=["POST"],
+        response_model=MessageResponse, dependencies=dependencies, summary="Revoke all sessions",
+    )
+
+
+register_session_routes(vendor_auth_router, "", _session_portal_dependency(AuthPortal.VENDOR))
 
 
 def _verify_otp_by_purpose(

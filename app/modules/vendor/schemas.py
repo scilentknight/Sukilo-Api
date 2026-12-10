@@ -141,6 +141,7 @@ class ApplicationResponse(BaseModel):
     version: int
     documents: list[DocumentResponse]
     onboarding_policy_version: int | None = None
+    review_reason: str | None = Field(default=None, description="Latest reason for rejection or requested corrections.")
 
 
 class ReviewReasonRequest(BaseModel):

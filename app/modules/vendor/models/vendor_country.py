@@ -91,6 +91,7 @@ class VendorCountry(Base):
     licensing_authority: Mapped[str | None] = mapped_column(String(160))
     vat_registered: Mapped[bool | None] = mapped_column(Boolean())
     onboarding_policy_version: Mapped[int | None] = mapped_column(Integer(), nullable=True)
+    review_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     verification_status: Mapped[VerificationStatus] = mapped_column(
         Enum(
             VerificationStatus,

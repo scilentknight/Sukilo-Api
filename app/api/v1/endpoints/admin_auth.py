@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Cookie, Depends, Header, Request, Response
+from fastapi import APIRouter, Cookie, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
@@ -16,15 +16,20 @@ from app.api.v1.endpoints.auth import (
     _set_session_cookies,
     get_identity_application,
     login_with_password,
+    register_session_routes,
+    require_session_portal,
 )
+from app.api.v1.endpoints.admin import require_admin
 from app.api.v1.endpoints.country_admin_onboarding import Onboarding
 from app.core.api_routes import PrivateValidationRoute
+from app.core.auth_context import AuthContext
 from app.core.database import get_db
 from app.modules.access.application import AccessApplication
-from app.modules.access.dependencies import get_access_application
+from app.modules.access.dependencies import get_access_application, require_authenticated
 from app.modules.admin.onboarding_evidence import OnboardingError
-from app.modules.admin.onboarding_schemas import CountryAdminDashboardSession, CountryAdminLoginResponse
+from app.modules.admin.onboarding_schemas import AppointmentRole, CountryAdminDashboardSession, CountryAdminLoginResponse
 from app.modules.identity.application import IdentityApplication
+from app.modules.identity.models import UserAccount
 from app.modules.identity.rate_limits import RateLimitExceeded
 from app.modules.identity.schemas import AccessTokenResponse, LoginRequest, MessageResponse, PasswordLoginRequest
 from app.modules.identity.service import AccountServiceError
@@ -70,7 +75,7 @@ def login_country_admin(
     payload: LoginRequest, request: Request, response: Response, db: Database,
     identity: Identity, access: Access, onboarding: Onboarding,
 ) -> CountryAdminLoginResponse:
-    """Sign in with the staff email, password, and assigned country code.
+    """Sign in as a Country Admin or Country Operations staff member.
 
     An `onboarding` session permits access only to the nominee's application.
     An `admin` session includes the normal access token and browser cookies.
@@ -86,18 +91,26 @@ def login_country_admin(
     authentication = identity.authentication
     host = request.client.host if request.client else ""
     ip_hash = identity.digests.digest("ip-address", host)
+    role_code = None
+    def permitted(account: UserAccount) -> bool:
+        nonlocal role_code
+        if account.status == AccountStatus.PENDING:
+            return True
+        role_code = access.assignments.country_staff_role(account.user_id, country.country_id)
+        return role_code is not None
     try:
         authentication.require_login_market(payload.country_code)
         account = authentication.verify_credentials(
             payload.identifier, payload.password, ip_hash, AuthPortal.STAFF,
             frozenset({AccountStatus.PENDING, AccountStatus.ACTIVE}),
-            permitted=lambda account: account.status == AccountStatus.PENDING
-            or access.assignments.can_sign_in_as_admin(account.user_id, country.country_id),
+            permitted=permitted,
         )
         if account.status == AccountStatus.PENDING:
             session = onboarding.resume(account, country.country_id)
             db.commit()
             return session
+        if role_code is None:
+            raise _auth_error()
         pair = authentication.start_password_session(
             account, device_id=payload.device_id, device_name=payload.device_name, ip_hash=ip_hash,
             user_agent_hash=identity.digests.digest("user-agent", request.headers.get("user-agent", "")),
@@ -112,7 +125,10 @@ def login_country_admin(
         raise _auth_error() from exc
     db.commit()
     csrf_token = _set_session_cookies(response, pair, AuthPortal.STAFF)
-    return CountryAdminDashboardSession(session_type="admin", access_token=pair.access_token, csrf_token=csrf_token)
+    return CountryAdminDashboardSession(
+        session_type="admin", role_code=AppointmentRole(role_code),
+        access_token=pair.access_token, csrf_token=csrf_token,
+    )
 
 
 @router.post("/super-admin/token/refresh", response_model=AccessTokenResponse)
@@ -137,7 +153,9 @@ def refresh_country_admin(
     response.headers["Cache-Control"] = "no-store"
     return _refresh(
         request, response, db, identity, refresh, csrf, csrf_header, AuthPortal.STAFF,
-        permitted=lambda actor: "COUNTRY_ADMIN" in access.assignments.list_own_role_codes(actor),
+        permitted=lambda actor: bool(
+            {"COUNTRY_ADMIN", "COUNTRY_OPERATIONS"}.intersection(access.assignments.list_own_role_codes(actor))
+        ),
     )
 
 
@@ -159,3 +177,16 @@ def logout_country_admin(
 ) -> MessageResponse:
     """Revoke the current approved Country Admin browser session."""
     return _logout(request, response, db, identity, refresh, csrf, csrf_header, AuthPortal.STAFF)
+
+
+def require_country_staff_session(
+    context: Annotated[AuthContext, Depends(require_authenticated)], identity: Identity, access: Access,
+) -> None:
+    """Limit staff session controls to active Country Admin and Operations accounts."""
+    require_session_portal(identity, context, AuthPortal.STAFF)
+    if not {"COUNTRY_ADMIN", "COUNTRY_OPERATIONS"}.intersection(access.assignments.list_own_role_codes(context)):
+        raise HTTPException(403, "An active country staff role is required.")
+
+
+register_session_routes(router, "/super-admin", require_admin, super_admin=True)
+register_session_routes(router, "/country-admin", require_country_staff_session)

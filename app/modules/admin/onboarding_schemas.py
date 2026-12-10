@@ -30,8 +30,15 @@ class ReviewDecision(StrEnum):
     REJECTED = "REJECTED"
 
 
-class InviteCountryAdminRequest(BaseModel):
-    """Provide a nominee's work contact details and intended market."""
+class AppointmentRole(StrEnum):
+    """Identify the role assigned by the invitation workflow."""
+
+    COUNTRY_ADMIN = "COUNTRY_ADMIN"
+    COUNTRY_OPERATIONS = "COUNTRY_OPERATIONS"
+
+
+class StaffContactRequest(BaseModel):
+    """Provide a staff nominee's work contact details."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -42,6 +49,11 @@ class InviteCountryAdminRequest(BaseModel):
         pattern=r"^\+[1-9][0-9]{6,14}$", description="Contact number in international E.164 format.",
         examples=["+9779801234567"],
     )
+
+
+class InviteCountryAdminRequest(StaffContactRequest):
+    """Provide contact details and the country to administer."""
+
     country_code: MarketCode = Field(description="Market to administer after approval.", examples=["NP"])
 
 
@@ -74,6 +86,7 @@ class CountryAdminDashboardSession(AccessTokenResponse):
     """Return the normal IAM session for an approved Country Admin."""
 
     session_type: Literal["admin"] = Field(description="Open the dashboard for the assigned country.")
+    role_code: AppointmentRole = Field(description="Select the workspace for this country role.")
 
 
 CountryAdminLoginResponse = Annotated[
@@ -132,6 +145,7 @@ class ApplicationResponse(BaseModel):
     application_id: UUID
     user_id: UUID
     country_code: str
+    role_code: AppointmentRole
     first_name: str | None
     last_name: str | None
     email: str | None

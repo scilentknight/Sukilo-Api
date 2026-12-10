@@ -21,6 +21,7 @@ from app.modules.admin.onboarding_evidence import (
 from app.modules.admin.onboarding_policy import CountryAdminPolicy, CountryAdminPolicyUnavailable, load_country_admin_policy
 from app.modules.admin.onboarding_repository import AdminApplication, AdminDecision, AdminEvidence, OnboardingRepository
 from app.modules.admin.onboarding_schemas import (
+    AppointmentRole,
     ApplicationDetail,
     ApplicationResponse,
     ApplicationStatus,
@@ -38,8 +39,8 @@ from app.modules.market.repository import DatabaseCountryReader
 
 _INVITATION_TTL = timedelta(hours=24)
 _SESSION_TTL = timedelta(hours=1)
-_EDITABLE = frozenset({ApplicationStatus.DRAFT, ApplicationStatus.CORRECTIONS_REQUIRED})
-_NOMINEE_ACCESS = _EDITABLE | {ApplicationStatus.SUBMITTED, ApplicationStatus.REJECTED}
+_EDITABLE = frozenset({ApplicationStatus.DRAFT, ApplicationStatus.CORRECTIONS_REQUIRED, ApplicationStatus.REJECTED})
+_NOMINEE_ACCESS = _EDITABLE | {ApplicationStatus.SUBMITTED}
 
 
 class OnboardingService:
@@ -60,15 +61,25 @@ class OnboardingService:
 
     def invite(self, actor: AuthContext, payload: InviteCountryAdminRequest) -> AdminApplication:
         """Create a pending staff identity and send its single-use setup link."""
+        return self._invite(actor, payload, AppointmentRole.COUNTRY_ADMIN)
+
+    def invite_operations(self, actor: AuthContext, payload: InviteCountryAdminRequest) -> AdminApplication:
+        """Invite a Country Operations nominee within an authorized market."""
+        return self._invite(actor, payload, AppointmentRole.COUNTRY_OPERATIONS)
+
+    def _invite(
+        self, actor: AuthContext, payload: InviteCountryAdminRequest, role: AppointmentRole,
+    ) -> AdminApplication:
         try:
             policy = load_country_admin_policy(self.markets, payload.country_code)
         except CountryAdminPolicyUnavailable:
             raise OnboardingError(409, "ADMIN_POLICY_UNAVAILABLE", "Activate a checklist for this market first.") from None
-        account = self._prepare_account(payload)
+        country_id = self.markets.resolve_country(policy.country_code).country_id
+        account = self._prepare_account(payload, role, country_id)
         now = self.identity.clock()
         application = AdminApplication(
             application_id=uuid4(), user_id=account.user_id,
-            country_id=self.markets.resolve_country(policy.country_code).country_id,
+            country_id=country_id, role_code=role,
             policy_id=policy.policy_id, policy_snapshot=policy.model_dump(mode="json"),
             status=ApplicationStatus.INVITED, invited_by=actor.user_id,
             invitation_expires_at=now + _INVITATION_TTL, created_at=now, updated_at=now,
@@ -78,9 +89,12 @@ class OnboardingService:
         self._send_invitation(application, account)
         return application
 
-    def resend(self, application_id: UUID) -> AdminApplication:
+    def resend(
+        self, application_id: UUID, *, country_id: UUID | None = None,
+        role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
+    ) -> AdminApplication:
         """Rotate an unaccepted invitation and invalidate its previous link."""
-        row = self.get(application_id, lock=True)
+        row = self.get(application_id, lock=True, role=role, country_id=country_id)
         if row.status != ApplicationStatus.INVITED:
             raise _bad_state("Only unaccepted invitations can be resent.")
         if self.identity.clock() < row.updated_at + timedelta(seconds=60):
@@ -191,11 +205,14 @@ class OnboardingService:
             decision=payload.decision.value, reason=payload.reason, decided_by=actor.user_id, decided_at=now,
         ))
 
-    def get(self, application_id: UUID, *, lock: bool = False) -> AdminApplication:
+    def get(
+        self, application_id: UUID, *, lock: bool = False, country_id: UUID | None = None,
+        role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
+    ) -> AdminApplication:
         """Load an appointment for a caller already authorized to review it."""
         row = self.repository.application(application_id, lock=lock)
-        if row is None:
-            raise OnboardingError(404, "ADMIN_APPLICATION_NOT_FOUND", "Country Admin application was not found.")
+        if row is None or row.role_code != role or (country_id is not None and row.country_id != country_id):
+            raise OnboardingError(404, "ADMIN_APPLICATION_NOT_FOUND", "Staff application was not found.")
         return row
 
     def policy(self, row: AdminApplication) -> CountryAdminPolicy:
@@ -207,6 +224,7 @@ class OnboardingService:
         account = self._account(row)
         return ApplicationResponse(
             application_id=row.application_id, user_id=row.user_id, country_code=self.policy(row).country_code,
+            role_code=AppointmentRole(row.role_code),
             first_name=account.first_name, last_name=account.last_name, email=account.email,
             phone_e164=account.phone_e164, status=ApplicationStatus(row.status),
             submission_revision=row.submission_revision, invitation_expires_at=row.invitation_expires_at,
@@ -224,6 +242,7 @@ class OnboardingService:
 
     def list(
         self, country_code: str | None, status: ApplicationStatus | None, limit: int, offset: int,
+        *, role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
     ) -> list[ApplicationResponse]:
         """Return a review queue filtered by market and application status."""
         try:
@@ -232,12 +251,15 @@ class OnboardingService:
             raise OnboardingError(404, "ADMIN_MARKET_NOT_FOUND", "The selected market was not found.") from None
         return [
             self.summary(row)
-            for row in self.repository.list_applications(country_id, status, limit, offset)
+            for row in self.repository.list_applications(role, country_id, status, limit, offset)
         ]
 
-    def document(self, application_id: UUID, document_id: UUID) -> tuple[str, bytes]:
+    def document(
+        self, application_id: UUID, document_id: UUID, *, country_id: UUID | None = None,
+        role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
+    ) -> tuple[str, bytes]:
         """Read only submitted private evidence for the selected application."""
-        row = self.get(application_id)
+        row = self.get(application_id, role=role, country_id=country_id)
         document = self.repository.document(application_id, document_id)
         if document is None or document.revision > row.submission_revision:
             raise OnboardingError(404, "ADMIN_DOCUMENT_NOT_FOUND", "Submitted evidence was not found.")
@@ -258,13 +280,19 @@ class OnboardingService:
             raise _bad_state("The nominee must complete email and password setup before approval.")
         account.status = AccountStatus.ACTIVE
         self.identity.accounts.flush()
-        assignments.grant_assignment(GrantAssignment(
-            actor=actor, target_user_id=row.user_id, role_code="COUNTRY_ADMIN",
+        command = GrantAssignment(
+            actor=actor, target_user_id=row.user_id, role_code=row.role_code,
             scope=ResourceScope(ScopeType.COUNTRY, row.country_id, row.country_id, None),
             valid_from=None, valid_to=None, step_up_token=step_up_token,
-        ))
+        )
+        if row.role_code == AppointmentRole.COUNTRY_OPERATIONS:
+            assignments.grant_onboarded_country_operations(command)
+        else:
+            assignments.grant_assignment(command)
 
-    def _prepare_account(self, payload: InviteCountryAdminRequest) -> UserAccount:
+    def _prepare_account(
+        self, payload: InviteCountryAdminRequest, role: AppointmentRole, country_id: UUID,
+    ) -> UserAccount:
         try:
             email = normalize_email(str(payload.email))
             phone = normalize_phone_e164(payload.phone_e164)
@@ -279,6 +307,8 @@ class OnboardingService:
             if (
                 previous is None or previous.status != ApplicationStatus.REJECTED
                 or account.status != AccountStatus.PENDING
+                or previous.role_code != role
+                or (role == AppointmentRole.COUNTRY_OPERATIONS and previous.country_id != country_id)
             ):
                 raise _staff_conflict()
             previous.session_digest = None
@@ -349,4 +379,4 @@ def _staff_conflict() -> OnboardingError:
 
 def _require_editable(row: AdminApplication) -> None:
     if row.status not in _EDITABLE:
-        raise _bad_state("Documents can only be changed before submission or when corrections are requested.")
+        raise _bad_state("Documents can be changed before submission, after rejection, or when corrections are requested.")

@@ -28,6 +28,12 @@ def test_admin_onboarding_routes_are_documented() -> None:
     assert "post" in paths[f"{nominee}/submit"]
     upload = paths[f"{nominee}/documents"]["post"]
     assert "multipart/form-data" in upload["requestBody"]["content"]
+    staff = f"{admin}/countries/{{country_code}}/staff/applications"
+    assert {"get", "post"} <= paths[staff].keys()
+    assert "post" in paths[f"{staff}/{{application_id}}/decision"]
+    invite_schema = spec["components"]["schemas"]["StaffContactRequest"]
+    assert set(invite_schema["required"]) == {"first_name", "last_name", "email", "phone_e164"}
+    assert set(invite_schema["properties"]) == set(invite_schema["required"])
 
 
 def test_only_market_scoped_logins_require_a_country_code() -> None:

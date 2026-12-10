@@ -32,7 +32,7 @@ from app.ports.country import CountryReader, CountryReference
 from app.ports.document_storage import DocumentStorage
 
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
-_EDITABLE = frozenset({OnboardingStatus.DRAFT, OnboardingStatus.REVIEW})
+_EDITABLE = frozenset({OnboardingStatus.DRAFT, OnboardingStatus.REVIEW, OnboardingStatus.REJECTED})
 _BASELINE_DOCUMENT = {
     VendorType.COMPANY: DocumentType.REGISTRATION,
     VendorType.INDIVIDUAL: DocumentType.OWNER_ID,
@@ -83,6 +83,7 @@ class ApplicationView:
     documents: tuple[DocumentView, ...]
     country_code: str | None = None
     onboarding_policy_version: int | None = None
+    review_reason: str | None = None
 
 
 class AccountReader(Protocol):
@@ -286,6 +287,7 @@ class VendorApplicationService:
         country.terms_version = terms_version
         country.terms_accepted_at = now
         country.onboarding_status = OnboardingStatus.SUBMITTED
+        country.review_reason = None
         country.selling_enabled = False
         country.payout_enabled = False
         country.version += 1
@@ -468,6 +470,7 @@ class VendorApplicationService:
             vendor_type=vendor.vendor_type,
             vendor_status=vendor.status,
             onboarding_status=country.onboarding_status,
+            review_reason=country.review_reason,
             selling_enabled=country.selling_enabled,
             payout_enabled=country.payout_enabled,
             version=country.version,

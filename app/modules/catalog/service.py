@@ -221,7 +221,7 @@ class CatalogTaxonomyService:
             self._consume(step_up_token, actor)
             return _reject_category(request, actor.user_id)
         self._consume(step_up_token, actor)
-        self._apply_category(request)
+        self._apply_category(actor, request)
         request.status = RequestStatus.APPROVED
         request.reviewed_by = actor.user_id
         return CategoryRequestView(request.request_id, request.status, request.category_id)
@@ -371,7 +371,7 @@ class CatalogTaxonomyService:
             raise CatalogServiceError(409, "Brand request is closed.", code="REQUEST_CLOSED")
         return request
 
-    def _apply_category(self, request: CategoryChangeRequest) -> None:
+    def _apply_category(self, actor: AuthContext, request: CategoryChangeRequest) -> None:
         """Insert a new category or keep an existing code unchanged."""
         if request.category_id is None:
             self._insert_requested_category(request)
@@ -383,7 +383,8 @@ class CatalogTaxonomyService:
             raise CatalogServiceError(409, "Category code is immutable.", code="CODE_IMMUTABLE")
         if request.proposed_parent_id == category.category_id:
             raise CatalogServiceError(422, "Category parent is invalid.")
-        if request.proposed_parent_id is not None:
+        if request.proposed_parent_id is not None and request.proposed_parent_id != category.parent_id:
+            self._require_global(actor, "catalog.category.write")
             self._require_parent(request.proposed_parent_id)
             category.parent_id = request.proposed_parent_id
 

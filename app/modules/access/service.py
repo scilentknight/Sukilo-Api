@@ -186,6 +186,15 @@ class AssignmentService:
             return "SUPER_ADMIN" in self.repository.list_active_role_codes(verified_user_id, now)
         return self.repository.has_country_admin_scope(verified_user_id, country_id, now)
 
+    def country_staff_role(self, verified_user_id: UUID, country_id: UUID) -> str | None:
+        """Return the highest supported active staff role in the requested country."""
+        self._bind_self_user(verified_user_id, None)
+        now = self.clock()
+        for role_code in ("COUNTRY_ADMIN", "COUNTRY_OPERATIONS"):
+            if self.repository.has_country_admin_scope(verified_user_id, country_id, now, role_code=role_code):
+                return role_code
+        return None
+
     def list_assignments(
         self,
         query: AssignmentQuery,
@@ -224,6 +233,13 @@ class AssignmentService:
 
     def grant_assignment(self, command: GrantAssignment) -> AssignmentView:
         """Grant one scoped role assignment."""
+        return self._grant_assignment(command, onboarded_operations=False)
+
+    def grant_onboarded_country_operations(self, command: GrantAssignment) -> AssignmentView:
+        """Grant Country Operations through a reviewed staff appointment only."""
+        return self._grant_assignment(command, onboarded_operations=True)
+
+    def _grant_assignment(self, command: GrantAssignment, *, onboarded_operations: bool) -> AssignmentView:
         now = self.clock()
         self._bind_self(command.actor)
         _validate_grant_command(command, now)
@@ -240,13 +256,18 @@ class AssignmentService:
             command.scope,
             projections,
         )
-        permissions = self.repository.get_role_permissions(role.role_id)
-        self._require_delegable(
-            command.actor,
-            command.scope,
-            permissions,
-            projections,
-        )
+        if onboarded_operations:
+            country_id = command.scope.country_id
+            if (
+                command.role_code != "COUNTRY_OPERATIONS"
+                or country_id is None or command.scope.scope_type != ScopeType.COUNTRY
+                or command.scope.scope_id != country_id or command.scope.vendor_id is not None
+                or not self.repository.has_country_admin_scope(command.actor.user_id, country_id, now)
+            ):
+                raise AssignmentDeniedError("An active Country Admin must approve country staff in their market.")
+        else:
+            permissions = self.repository.get_role_permissions(role.role_id)
+            self._require_delegable(command.actor, command.scope, permissions, projections)
         target = self._lock_active_account(command.target_user_id)
         self.repository.acquire_overlap_lock(
             command.target_user_id,

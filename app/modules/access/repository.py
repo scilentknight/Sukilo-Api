@@ -180,13 +180,15 @@ class AssignmentRepository:
         )
         return list(self.db.scalars(statement))
 
-    def has_country_admin_scope(self, user_id: UUID, country_id: UUID, now: datetime) -> bool:
-        """Check for an active Country Admin assignment in the exact market."""
+    def has_country_admin_scope(
+        self, user_id: UUID, country_id: UUID, now: datetime, *, role_code: str = "COUNTRY_ADMIN",
+    ) -> bool:
+        """Check for an active country role assignment in the exact market."""
         statement = (
             select(UserRoleAssignment.assignment_id)
             .join(Role, Role.role_id == UserRoleAssignment.role_id)
             .where(
-                Role.code == "COUNTRY_ADMIN", Role.status == RoleStatus.ACTIVE,
+                Role.code == role_code, Role.status == RoleStatus.ACTIVE,
                 UserRoleAssignment.user_id == user_id,
                 UserRoleAssignment.scope_type == ScopeType.COUNTRY,
                 UserRoleAssignment.country_id == country_id,

@@ -22,6 +22,7 @@ class AdminApplication(Base):
     country_id: Mapped[UUID]
     policy_id: Mapped[UUID]
     policy_snapshot: Mapped[dict[str, object]] = mapped_column(JSONB)
+    role_code: Mapped[str]
     status: Mapped[str]
     invitation_digest: Mapped[str | None]
     invitation_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -99,10 +100,10 @@ class OnboardingRepository:
         ))
 
     def list_applications(
-        self, country_id: UUID | None, status: str | None, limit: int, offset: int,
+        self, role_code: str, country_id: UUID | None, status: str | None, limit: int, offset: int,
     ) -> list[AdminApplication]:
         """Return a stable page without loading document blobs."""
-        query = select(AdminApplication)
+        query = select(AdminApplication).where(AdminApplication.role_code == role_code)
         if country_id is not None:
             query = query.where(AdminApplication.country_id == country_id)
         if status is not None:

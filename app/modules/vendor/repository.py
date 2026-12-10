@@ -4,7 +4,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.modules.vendor.models import (
     Store,
@@ -406,7 +406,11 @@ class VendorRepository:
         Returns:
             Matching payout destination, or `None`.
         """
-        statement = select(VendorPayoutAccount).where(
+        statement = select(VendorPayoutAccount).options(load_only(
+            VendorPayoutAccount.vendor_payout_account_id, VendorPayoutAccount.vendor_country_id,
+            VendorPayoutAccount.currency_code, VendorPayoutAccount.account_number_masked,
+            VendorPayoutAccount.is_default, VendorPayoutAccount.verification_status,
+        )).where(
             VendorPayoutAccount.vendor_payout_account_id == payout_account_id,
         )
         if for_update:

@@ -56,6 +56,89 @@ def test_swagger_documents_separate_portals_and_bearer_auth() -> None:
     assert "password_reset" in verify["responses"]["200"]["content"]["application/json"]["examples"]
 
 
+def test_swagger_groups_step_up_with_its_verification() -> None:
+    """Make both steps for sensitive approvals discoverable without changing API URLs."""
+    spec = app.openapi()
+    paths = spec["paths"]
+    tag = "Step-up verification"
+    assert tag in {item["name"] for item in spec["tags"]}
+    request = paths["/api/v1/auth/step-up/request"]["post"]
+    assert request["tags"] == [tag]
+    verify = paths["/api/v1/auth/otp/verify"]["post"]
+    assert set(verify["tags"]) == {tag, "Customer authentication"}
+    example = verify["requestBody"]["content"]["application/json"]["examples"]["country_admin_approval"]["value"]
+    assert example["purpose"] == "STEP_UP"
+    assert example["action_class"] == "iam.assignment.grant"
+    vendor_verify = paths["/api/v1/vendor/otp/verify"]["post"]
+    assert tag not in vendor_verify["tags"]
+    requirements = paths["/api/v1/admin/country-admin-onboarding/requirements/{country_code}"]["get"]
+    assert requirements["tags"] == ["Country Admin onboarding: review"]
+
+
+def test_swagger_shows_vendor_review_action_classes_where_used() -> None:
+    """Advertise matching examples and headers for each vendor review decision."""
+    paths = app.openapi()["paths"]
+    request = paths["/api/v1/auth/step-up/request"]["post"]
+    verify = paths["/api/v1/auth/otp/verify"]["post"]
+    request_examples = request["requestBody"]["content"]["application/json"]["examples"]
+    verify_examples = verify["requestBody"]["content"]["application/json"]["examples"]
+    assert request_examples["country_admin_approval"]["value"]["action_class"] == "iam.assignment.grant"
+    for action, example, action_class in (
+        ("approve", "vendor_approval", "vendor.application.approve"),
+        ("reject", "vendor_rejection", "vendor.application.reject"),
+        ("request-info", "vendor_request_info", "vendor.application.review"),
+    ):
+        assert request_examples[example]["value"]["action_class"] == action_class
+        assert verify_examples[example]["value"]["action_class"] == action_class
+        assert verify_examples[example]["value"]["purpose"] == "STEP_UP"
+        operation = paths[f"/api/v1/vendor/reviews/{{vendor_country_id}}/{action}"]["post"]
+        grant = next(p for p in operation["parameters"] if p["name"] == "X-Step-Up-Grant")
+        assert f"`{action_class}`" in grant["description"]
+
+
+def test_swagger_prefills_vendor_approval_on_shared_otp_verification() -> None:
+    """Include the action class in Swagger's first verification example."""
+    spec = TestClient(app).get("/openapi.json").json()
+    verify = spec["paths"]["/api/v1/auth/otp/verify"]["post"]
+    examples = verify["requestBody"]["content"]["application/json"]["examples"]
+    default_key, default_example = next(iter(examples.items()))
+    assert default_key == "vendor_approval"
+    assert default_example["value"]["purpose"] == "STEP_UP"
+    assert default_example["value"]["action_class"] == "vendor.application.approve"
+    assert examples["register"]["value"]["purpose"] == "REGISTER"
+    assert examples["reset"]["value"]["purpose"] == "RESET"
+
+
+def test_swagger_groups_operations_by_workflow() -> None:
+    """Keep distinct workflows easy to locate and avoid unused category headings."""
+    spec = app.openapi()
+    paths = spec["paths"]
+    expected = {
+        ("get", "/me"): "Customer profile and preferences",
+        ("post", "/me/addresses"): "Customer addresses",
+        ("get", "/me/data-exports/{export_request_id}"): "Customer privacy",
+        ("post", "/vendor/applications"): "Vendor onboarding",
+        ("post", "/vendor/payout-accounts/{payout_account_id}/verify"): "Vendor payouts",
+        ("get", "/catalog/categories"): "Catalog categories and brands",
+        ("post", "/catalog/products/{product_id}/moderate"): "Catalog products and moderation",
+        ("post", "/catalog/offers/{offer_id}/publish"): "Catalog offers",
+        ("post", "/admin/super-admin/login"): "Super Admin authentication",
+        ("post", "/admin/country-admin/login"): "Country Admin authentication",
+        ("get", "/admin/country-admin-onboarding/nominee/me"): "Country Admin onboarding: applicant",
+        ("get", "/admin/countries"): "Admin dashboards",
+        ("get", "/admin/vendor-applications"): "Admin marketplace records",
+        ("get", "/admin/catalog/offers"): "Admin catalog records",
+    }
+    for (method, path), tag in expected.items():
+        assert paths[f"/api/v1{path}"][method]["tags"] == [tag]
+    declared = [item["name"] for item in spec["tags"]]
+    used = {tag for methods in paths.values() for op in methods.values() for tag in op["tags"]}
+    assert set(declared) == used
+    assert len(declared) == len(used)
+    assert declared.index("Super Admin authentication") < declared.index("Country Admin onboarding: review")
+    assert declared[-2:] == ["Health", "Vectors"]
+
+
 def test_swagger_documents_customer_social_login() -> None:
     """Keep Google and Apple discoverable as public customer auth routes."""
     spec = app.openapi()

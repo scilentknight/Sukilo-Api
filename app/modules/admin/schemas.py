@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.modules.catalog.types import (
     ModerationStatus,
@@ -119,10 +119,16 @@ class VendorResponse(BaseModel):
     countries: list[VendorCountryResponse]
 
 
+class ListedVendorResponse(VendorResponse):
+    """Include the seller contact address in the authorized vendor list."""
+
+    owner_email: str | None = Field(description="Full email address of the vendor owner, if available.")
+
+
 class VendorListResponse(BaseModel):
     """Expose one vendor page."""
 
-    items: list[VendorResponse]
+    items: list[ListedVendorResponse]
     total: int
     limit: int
     offset: int

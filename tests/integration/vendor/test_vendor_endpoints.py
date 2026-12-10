@@ -1,7 +1,7 @@
 """Test seller HTTP responses hide document storage keys."""
 
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -31,6 +31,32 @@ class ApplicationService:
         del actor, vendor_country_id, vendor_document_id
         from app.modules.vendor.errors import VendorServiceError
         raise VendorServiceError(404, "Document is unavailable.")
+
+
+@pytest.mark.parametrize(("content", "media_type", "extension"), [
+    (b"%PDF-1.7\nsynthetic document", "application/pdf", "pdf"),
+    (b"\x89PNG\r\n\x1a\nsynthetic image", "image/png", "png"),
+    (b"\xff\xd8\xff\xe0synthetic image", "image/jpeg", "jpg"),
+    (b"<html>not a supported document</html>", "application/octet-stream", "bin"),
+])
+def test_document_download_uses_a_safe_extension(content: bytes, media_type: str, extension: str) -> None:
+    """Preserve the stored bytes and send a filename matching the detected format."""
+    client = _client()
+    class DownloadService:
+        """Return synthetic bytes after resolving the requested document."""
+        def download_document(self, actor: AuthContext, application_id: UUID, document_id: UUID) -> bytes:
+            """Supply the document payload for the download response."""
+            del actor, application_id, document_id
+            return content
+    client.app.dependency_overrides[get_application_service] = DownloadService
+    document_id = uuid4()
+    response = client.get(f"/api/v1/vendor/applications/{uuid4()}/documents/{document_id}/content")
+    assert response.status_code == 200
+    assert response.content == content
+    assert response.headers["Content-Type"] == media_type
+    assert response.headers["Content-Disposition"] == f'attachment; filename="seller-document-{document_id}.{extension}"'
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
 
 
 def _client() -> TestClient:

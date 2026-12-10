@@ -18,7 +18,7 @@ from app.core.auth_context import AuthContext
 from app.core.config import settings
 from app.core.database import get_db
 from app.modules.access.application import AccessApplication
-from app.modules.access.dependencies import get_access_application
+from app.modules.access.dependencies import get_access_application, require_authenticated
 from app.modules.access.service import AssignmentConflictError, AssignmentError
 from app.modules.admin.onboarding_evidence import EvidenceUpload, OnboardingError
 from app.modules.admin.onboarding_repository import OnboardingRepository
@@ -27,10 +27,12 @@ from app.modules.admin.onboarding_schemas import (
     ApplicationDetail,
     ApplicationResponse,
     ApplicationStatus,
+    AppointmentRole,
     EvidenceResponse,
     InviteCountryAdminRequest,
     NomineeSessionResponse,
     ReviewCountryAdminRequest,
+    StaffContactRequest,
 )
 from app.modules.admin.onboarding_service import OnboardingService
 from app.modules.identity.application import IdentityApplication
@@ -38,6 +40,7 @@ from app.modules.identity.grants import AuthGrantError
 from app.modules.identity.rate_limits import RateLimitExceeded
 from app.modules.identity.service import AccountServiceError
 from app.modules.market.repository import DatabaseCountryReader
+from app.ports.country import CountryReference
 
 
 class OnboardingRoute(PrivateValidationRoute):
@@ -82,6 +85,24 @@ router = APIRouter(
         409: {"description": "The request conflicts with the current application, checklist, or staff record."},
     },
 )
+staff_router = APIRouter(
+    prefix="/admin/countries/{country_code}/staff", tags=["Country staff onboarding"],
+    route_class=OnboardingRoute, responses=router.responses,
+)
+_OPERATIONS = AppointmentRole.COUNTRY_OPERATIONS
+_INVITATION_RESPONSES = {
+    503: {"description": "Invitation email could not be delivered or is not configured."},
+}
+_EVIDENCE_DOWNLOAD_RESPONSES = {
+    200: {
+        "description": "Private submitted document, returned as a download.",
+        "content": {
+            media_type: {"schema": {"type": "string", "format": "binary"}}
+            for media_type in ("application/pdf", "image/jpeg", "image/png")
+        },
+    },
+    404: {"description": "No matching submitted document belongs to this application."},
+}
 _onboarding_bearer = HTTPBearer(
     scheme_name="CountryAdminOnboarding", auto_error=False,
     description="Paste the onboarding_token from Accept Invitation or Country Admin login. It is not an IAM access token.",
@@ -108,9 +129,7 @@ def get_onboarding_service(db: Database, identity: Identity) -> OnboardingServic
 Onboarding = Annotated[OnboardingService, Depends(get_onboarding_service)]
 
 
-@router.post("/applications", status_code=201, responses={
-    503: {"description": "Invitation email could not be delivered or is not configured."},
-})
+@router.post("/applications", status_code=201, responses=_INVITATION_RESPONSES)
 def invite_country_admin(
     payload: InviteCountryAdminRequest, actor: SuperAdmin, service: Onboarding, db: Database,
 ) -> ApplicationResponse:
@@ -154,22 +173,20 @@ def resend_country_admin_invitation(
     return result
 
 
-@router.get("/applications/{application_id}/documents/{document_id}", response_class=Response, responses={
-    200: {
-        "description": "Private submitted document, returned as a download.",
-        "content": {
-            media_type: {"schema": {"type": "string", "format": "binary"}}
-            for media_type in ("application/pdf", "image/jpeg", "image/png")
-        },
-    },
-    404: {"description": "No matching submitted document belongs to this application."},
-})
+@router.get(
+    "/applications/{application_id}/documents/{document_id}",
+    response_class=Response, responses=_EVIDENCE_DOWNLOAD_RESPONSES,
+)
 def download_country_admin_document(
     application_id: ApplicationId, document_id: DocumentId, actor: SuperAdmin, service: Onboarding,
 ) -> Response:
     """Download only submitted evidence as an attachment after Super Admin authorization."""
     del actor
     media_type, content = service.document(application_id, document_id)
+    return _evidence_download(document_id, media_type, content)
+
+
+def _evidence_download(document_id: UUID, media_type: str, content: bytes) -> Response:
     extension = {"application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png"}[media_type]
     return Response(content, media_type=media_type, headers={
         "Content-Disposition": f'attachment; filename="evidence-{document_id}.{extension}"',
@@ -185,8 +202,111 @@ def review_country_admin_application(
         alias="X-Step-Up-Grant", description="Required on approval; use the grant for iam.assignment.grant.",
     )] = None,
 ) -> ApplicationDetail:
-    """Approve, request corrections, or reject the exact submitted revision."""
+    """Approve, request corrections, or reject the exact submitted revision.
+
+    For approval, use the **Step-up verification** section to request and
+    verify a code for `iam.assignment.grant`, then supply the returned grant
+    in `X-Step-Up-Grant`. Corrections and rejection require a reason, not a grant.
+    """
     row = service.get(application_id, lock=True)
+    service.decide(actor, row, payload, access.assignments, step_up)
+    db.commit()
+    access.assignments.commit_invalidations()
+    return service.detail(row)
+
+
+def require_staff_market(
+    country_code: Annotated[str, Path(pattern=r"^[A-Za-z]{2}$", description="The Country Admin's assigned market.")],
+    db: Database,
+    actor: Annotated[AuthContext, Depends(require_authenticated)],
+    access: Access,
+) -> tuple[AuthContext, CountryReference]:
+    """Authorize staff management for an active Country Admin in the requested market."""
+    try:
+        country = DatabaseCountryReader(db).resolve_country(country_code)
+    except KeyError:
+        raise HTTPException(404, "Market is unavailable.") from None
+    if not access.assignments.can_sign_in_as_admin(actor.user_id, country.country_id):
+        raise HTTPException(403, "An active Country Admin assignment in this market is required.")
+    return actor, country
+
+
+StaffMarket = Annotated[tuple[AuthContext, CountryReference], Depends(require_staff_market)]
+
+
+@staff_router.post("/applications", status_code=201, responses=_INVITATION_RESPONSES)
+def invite_country_staff(
+    payload: StaffContactRequest, scope: StaffMarket, service: Onboarding, db: Database,
+) -> ApplicationResponse:
+    """Invite a Country Operations staff member and email a one-time setup link."""
+    actor, country = scope
+    invitation = InviteCountryAdminRequest(country_code=country.code, **payload.model_dump())
+    result = service.summary(service.invite_operations(actor, invitation))
+    db.commit()
+    return result
+
+
+@staff_router.get("/applications")
+def list_country_staff(
+    scope: StaffMarket, service: Onboarding,
+    status: Annotated[ApplicationStatus | None, Query(description="Filter by onboarding status.")] = None,
+    limit: Annotated[int, Query(ge=1, le=100, description="Maximum returned applications.")] = 25,
+    offset: Annotated[int, Query(ge=0, description="Number of applications to skip.")] = 0,
+) -> list[ApplicationResponse]:
+    """List only Country Operations appointments in the assigned market."""
+    _, country = scope
+    return service.list(country.code, status, limit, offset, role=_OPERATIONS)
+
+
+@staff_router.get("/applications/{application_id}")
+def read_country_staff(application_id: ApplicationId, scope: StaffMarket, service: Onboarding) -> ApplicationDetail:
+    """Read a staff application, pinned checklist, and prior decisions."""
+    _, country = scope
+    return service.detail(service.get(application_id, role=_OPERATIONS, country_id=country.country_id))
+
+
+@staff_router.post("/applications/{application_id}/resend-invitation")
+def resend_country_staff_invitation(
+    application_id: ApplicationId, scope: StaffMarket, service: Onboarding, db: Database,
+) -> ApplicationResponse:
+    """Replace an unaccepted staff invitation link."""
+    _, country = scope
+    result = service.summary(service.resend(application_id, role=_OPERATIONS, country_id=country.country_id))
+    db.commit()
+    return result
+
+
+@staff_router.get(
+    "/applications/{application_id}/documents/{document_id}",
+    response_class=Response, responses=_EVIDENCE_DOWNLOAD_RESPONSES,
+)
+def download_country_staff_evidence(
+    application_id: ApplicationId, document_id: DocumentId, scope: StaffMarket, service: Onboarding,
+) -> Response:
+    """Download submitted staff evidence from the assigned market."""
+    _, country = scope
+    media_type, content = service.document(
+        application_id, document_id, role=_OPERATIONS, country_id=country.country_id,
+    )
+    return _evidence_download(document_id, media_type, content)
+
+
+@staff_router.post("/applications/{application_id}/decision")
+def review_country_staff(
+    application_id: ApplicationId, payload: ReviewCountryAdminRequest, scope: StaffMarket,
+    service: Onboarding, db: Database, access: Access,
+    step_up: Annotated[str | None, Header(
+        alias="X-Step-Up-Grant", description="Required on approval; use the grant for iam.assignment.grant.",
+    )] = None,
+) -> ApplicationDetail:
+    """Approve, request corrections, or reject a submitted Country Operations appointment.
+
+    To approve, complete Step-up verification as the Country Admin who is
+    submitting the decision and use the grant for `iam.assignment.grant`.
+    To request corrections or reject, enter a reason the applicant can act on.
+    """
+    actor, country = scope
+    row = service.get(application_id, lock=True, role=_OPERATIONS, country_id=country.country_id)
     service.decide(actor, row, payload, access.assignments, step_up)
     db.commit()
     access.assignments.commit_invalidations()

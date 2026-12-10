@@ -197,8 +197,9 @@ with `submission_revision` and one of these `decision` values:
 - `CORRECTIONS_REQUIRED`: include a `reason` describing what to fix. The
   nominee sees it in `/nominee/me`, replaces the relevant evidence, and
   submits a new revision. Unchanged evidence carries forward.
-- `REJECTED`: include a `reason`. This closes the application without granting
-  access. A Super Admin can create a new invitation if appropriate.
+- `REJECTED`: include a `reason`. Access remains restricted. The nominee can
+  read the reason, upload corrected evidence, and submit a new revision from
+  the same account. A replacement invitation is also available if needed.
 - `APPROVED`: send a fresh `X-Step-Up-Grant` as described below. Approval activates
   the staff account and grants `COUNTRY_ADMIN` only in the invited country.
 
@@ -231,3 +232,49 @@ open the dashboard. For a Nepal appointment,
 Both `/api/v1/admin/super-admin` and `/api/v1/admin/country-admin` have their
 own `/token/refresh` and `/logout` routes; use the cookies from that login,
 the returned `csrf_token` as `X-CSRF-Token`, and an allowed browser origin.
+
+### 6. Invite and review Country Operations staff
+
+Sign in as the Country Admin for the market. In Swagger, open **Country staff
+onboarding** and use `/api/v1/admin/countries/{country_code}/staff/applications`.
+To invite someone, submit their first name, last name, work email, and phone
+number. The URL determines the country and the appointment is always for
+`COUNTRY_OPERATIONS`.
+
+The staff nominee follows the same setup, login, and document submission steps
+above. The invitation uses that market's active identity checklist. The Country
+Admin can list applications, resend an unaccepted invitation, and review or
+download submitted evidence for their own market. Request corrections or reject
+with a reason. To approve, request and verify a fresh step-up code as the
+Country Admin with `action_class: "iam.assignment.grant"` and send the returned
+`grant` as `X-Step-Up-Grant` with the submitted revision.
+
+After approval, the nominee signs in again at the same Country Admin login.
+The response contains `role_code: "COUNTRY_OPERATIONS"` and the normal session.
+That role can review sellers, verify payout destinations, and moderate catalog
+items in the appointed country. Staff onboarding and Country Admin dashboards
+remain restricted to Country Admins.
+
+### 7. Review marketplace records
+
+Country Admins select their assigned market with `country_code` when browsing
+vendors, seller applications, categories, brands, products, and offers in
+Swagger's Admin sections. An unfiltered view remains available to Super Admin.
+Product moderation applies only to the product's submission in the selected
+market. Country Admins can publish eligible offers in that market, using a
+fresh step-up grant. Shared catalog settings and global customer records remain
+Super Admin operations.
+
+The seller review endpoints accept a Country Admin or Country Operations grant
+for the seller application's market. Use a fresh step-up grant for the relevant
+action. Rejected sellers can read `review_reason`, correct their details or
+evidence, and resubmit using the active checklist and terms.
+
+### 8. Manage account sessions
+
+The Super Admin, Country Admin, and Vendor authentication sections each offer
+session listing, revocation of a selected session, and revoke-all. Session
+controls affect only the authenticated account. Super Admin uses the same
+underlying account as customer authentication, so revoke-all also signs out
+that account's customer sessions. With `keep_current: true`, refresh the
+current session to get a new access token.
