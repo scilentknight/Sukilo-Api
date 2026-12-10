@@ -3,8 +3,8 @@
 ## Before testing
 
 1. Run `uv run alembic upgrade head`.
-2. Use an existing account with an active global `SUPER_ADMIN` assignment.
-   This flow does not bootstrap the first Super Admin.
+2. Use an account with an active global `SUPER_ADMIN` assignment, or run the
+   [offline bootstrap command](#create-the-first-super-admin) to create it.
 3. Configure `COUNTRY_ADMIN_DOCUMENT_ENCRYPTION_KEY` with a stable Fernet key.
    Keep it separate from the seller document key and keep it available for
    reading previously uploaded evidence.
@@ -40,6 +40,27 @@ SELECT country_id, 'COUNTRY_ADMIN_ONBOARDING', 1,
 FROM market.country
 WHERE code = 'NP' AND status = 'ACTIVE';
 ```
+
+## Create the first Super Admin
+
+After running the migrations, use the offline command with an email address
+whose ownership you have verified. For example:
+
+```shell
+uv run python -m app.commands.create_super_admin --verified-email admin@example.com --first-name Asha --last-name Sharma --approval-reference OPS-123
+```
+
+The command prompts privately for the password and confirmation. `--phone`
+is optional. It creates a new account and records the approval reference in
+the database. It assigns only `SUPER_ADMIN` with `GLOBAL` scope: no country,
+vendor, or staff role is needed. It refuses to modify an existing account or
+create a second active Super Admin.
+
+Use the privileged database connection that runs migrations, not the web
+runtime role. In local development the command uses `DATABASE_URL` unless
+`SUPER_ADMIN_BOOTSTRAP_DATABASE_URL` is set. In production, the explicit
+offline connection is required. After creation, sign in with
+`POST /api/v1/admin/super-admin/login`.
 
 ## Country evidence policies
 
@@ -149,31 +170,33 @@ Wait at least one minute between sends.
 
 ### 2. Accept the invitation as the nominee
 
-Run `POST /api/v1/admin/country-admin-onboarding/nominee/accept` with
+Run `POST /api/v1/admin/country-team/onboarding/accept` with
 `application_id` and `invitation_token` from the email link, and `new_password`
 chosen by the nominee. Expect `200` with `onboarding_token`, `expires_at`, and
-`application_id`. Paste `onboarding_token` into **CountryAdminOnboarding**,
+`application_id`. Paste `onboarding_token` into **CountryOnboardingToken**,
 not **SukiloBearer**. This token cannot access the admin dashboard.
 
-To resume later, run `POST /api/v1/admin/country-admin/login` with the work email
+To resume later, run `POST /api/v1/admin/country-team/login` with the work email
 as `identifier`, the chosen `password`, and the invitation's `country_code`
 (for example, `NP`). Device details are optional. Before approval, the response
 has `session_type: "onboarding"`, `application_status`, and a fresh
 `onboarding_token` that replaces the previous token. Use it with
-**CountryAdminOnboarding** to show the checklist or review decision, never to
+**CountryOnboardingToken** to show the checklist or review decision, never to
 open the admin dashboard.
 
 ### 3. Upload and submit evidence as the nominee
 
-1. Run `GET /api/v1/admin/country-admin-onboarding/nominee/me` to read the
+In Swagger, use **Country Admin & Staff — My Application**.
+
+1. Run `GET /api/v1/admin/country-team/onboarding/me` to read the
    checklist version pinned to this appointment.
-2. Run `POST /api/v1/admin/country-admin-onboarding/nominee/documents` using
+2. Run `POST /api/v1/admin/country-team/onboarding/documents` using
    `multipart/form-data`. Choose a `file` (PDF, JPEG, or PNG, up to 10 MiB)
    and set `document_code` to a code in the checklist, e.g. `NP_NATIONAL_ID`.
    Set `expires_on` to `YYYY-MM-DD` when the document shows an expiry date.
    Omit `document_number` unless the checklist specifically requires it.
    Expect `201` with `document_id` and metadata, not the document bytes.
-3. Run `POST /api/v1/admin/country-admin-onboarding/nominee/submit` without a
+3. Run `POST /api/v1/admin/country-team/onboarding/submit` without a
    request body. Expect `200`, `status: "SUBMITTED"`, and `submission_revision: 1`
    on the first submission. If the checklist is incomplete, expect `409`
    `ADMIN_EVIDENCE_INCOMPLETE`. Submitted evidence cannot be edited unless the
@@ -195,7 +218,7 @@ Run `POST /api/v1/admin/country-admin-onboarding/applications/{application_id}/d
 with `submission_revision` and one of these `decision` values:
 
 - `CORRECTIONS_REQUIRED`: include a `reason` describing what to fix. The
-  nominee sees it in `/nominee/me`, replaces the relevant evidence, and
+  nominee sees it in `/api/v1/admin/country-team/onboarding/me`, replaces the relevant evidence, and
   submits a new revision. Unchanged evidence carries forward.
 - `REJECTED`: include a `reason`. Access remains restricted. The nominee can
   read the reason, upload corrected evidence, and submit a new revision from
@@ -233,13 +256,19 @@ Both `/api/v1/admin/super-admin` and `/api/v1/admin/country-admin` have their
 own `/token/refresh` and `/logout` routes; use the cookies from that login,
 the returned `csrf_token` as `X-CSRF-Token`, and an allowed browser origin.
 
-### 6. Invite and review Country Operations staff
+### 6. Invite, review, and manage country staff
 
-Sign in as the Country Admin for the market. In Swagger, open **Country staff
-onboarding** and use `/api/v1/admin/countries/{country_code}/staff/applications`.
+Sign in as the Country Admin for the market. In Swagger, open
+**Country Admin — Review Staff Applications** and use
+`/api/v1/admin/countries/{country_code}/staff/applications`.
 To invite someone, submit their first name, last name, work email, and phone
-number. The URL determines the country and the appointment is always for
-`COUNTRY_OPERATIONS`.
+number. The URL determines the country. Set `role_code` to the required
+staff role; it defaults to `COUNTRY_OPERATIONS` for existing callers:
+
+- `COUNTRY_OPERATIONS`: seller application review and decisions.
+- `COUNTRY_CATALOG_MODERATOR`: category enablement, brand review, and product moderation.
+- `COUNTRY_FINANCE`: verification of seller payout destinations, not releasing funds.
+- `COUNTRY_MARKETING` and `MODERATOR_SUPPORT`: distinct roles with no operational permissions yet.
 
 The staff nominee follows the same setup, login, and document submission steps
 above. The invitation uses that market's active identity checklist. The Country
@@ -249,11 +278,17 @@ with a reason. To approve, request and verify a fresh step-up code as the
 Country Admin with `action_class: "iam.assignment.grant"` and send the returned
 `grant` as `X-Step-Up-Grant` with the submitted revision.
 
-After approval, the nominee signs in again at the same Country Admin login.
-The response contains `role_code: "COUNTRY_OPERATIONS"` and the normal session.
-That role can review sellers, verify payout destinations, and moderate catalog
-items in the appointed country. Staff onboarding and Country Admin dashboards
-remain restricted to Country Admins.
+After approval, the nominee signs in again at the same country staff login.
+The response contains the assigned `role_code` and a normal session.
+Use `PATCH /api/v1/admin/countries/{country_code}/staff/applications/{application_id}/role`
+with the new `role_code`, a `reason`, and a fresh `iam.assignment.grant` step-up
+grant to replace the role of approved staff. The staff member signs in again to
+use the new role. Staff onboarding and Country Admin dashboards remain
+restricted to Country Admins.
+
+Existing `COUNTRY_OPERATIONS` appointments keep seller review access. To
+delegate catalog moderation or payout-account verification, assign the
+corresponding specialized role.
 
 ### 7. Review marketplace records
 
@@ -272,9 +307,15 @@ evidence, and resubmit using the active checklist and terms.
 
 ### 8. Manage account sessions
 
-The Super Admin, Country Admin, and Vendor authentication sections each offer
+The Super Admin, Country staff, and Vendor authentication sections each offer
 session listing, revocation of a selected session, and revoke-all. Session
 controls affect only the authenticated account. Super Admin uses the same
 underlying account as customer authentication, so revoke-all also signs out
 that account's customer sessions. With `keep_current: true`, refresh the
 current session to get a new access token.
+
+Existing clients can continue using `/api/v1/admin/country-staff/...` or
+`/api/v1/admin/country-admin/...` where previously supported. The former nominee
+paths under `/api/v1/admin/country-admin-onboarding/nominee/...` also stay
+available. Swagger lists the canonical `/api/v1/admin/country-team` routes.
+Super Admin and Country Admin review URLs are unchanged.

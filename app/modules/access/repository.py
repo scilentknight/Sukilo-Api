@@ -184,6 +184,10 @@ class AssignmentRepository:
         self, user_id: UUID, country_id: UUID, now: datetime, *, role_code: str = "COUNTRY_ADMIN",
     ) -> bool:
         """Check for an active country role assignment in the exact market."""
+        return self.country_assignment_id(user_id, country_id, now, role_code) is not None
+
+    def country_assignment_id(self, user_id: UUID, country_id: UUID, now: datetime, role_code: str) -> UUID | None:
+        """Find the active assignment for a role in one exact market."""
         statement = (
             select(UserRoleAssignment.assignment_id)
             .join(Role, Role.role_id == UserRoleAssignment.role_id)
@@ -198,7 +202,7 @@ class AssignmentRepository:
             )
             .limit(1)
         )
-        return self.db.scalar(statement) is not None
+        return self.db.scalar(statement)
 
     def get_role_by_code_for_update(self, code: str) -> Role | None:
         """Lock and return a role by stable code."""

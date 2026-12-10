@@ -25,6 +25,7 @@ from app.core.api_routes import PrivateValidationRoute
 from app.core.auth_context import AuthContext
 from app.core.database import get_db
 from app.modules.access.application import AccessApplication
+from app.modules.access.catalog import COUNTRY_STAFF_ROLES
 from app.modules.access.dependencies import get_access_application, require_authenticated
 from app.modules.admin.onboarding_evidence import OnboardingError
 from app.modules.admin.onboarding_schemas import AppointmentRole, CountryAdminDashboardSession, CountryAdminLoginResponse
@@ -70,12 +71,14 @@ def login_super_admin(
     )
 
 
-@router.post("/country-admin/login", responses=_LOGIN_ERRORS)
+@router.post("/country-admin/login", responses=_LOGIN_ERRORS, include_in_schema=False)
+@router.post("/country-staff/login", responses=_LOGIN_ERRORS, include_in_schema=False)
+@router.post("/country-team/login", responses=_LOGIN_ERRORS, summary="Sign in to the country team portal")
 def login_country_admin(
     payload: LoginRequest, request: Request, response: Response, db: Database,
     identity: Identity, access: Access, onboarding: Onboarding,
 ) -> CountryAdminLoginResponse:
-    """Sign in as a Country Admin or Country Operations staff member.
+    """Sign in as a Country Admin or country staff member.
 
     An `onboarding` session permits access only to the nominee's application.
     An `admin` session includes the normal access token and browser cookies.
@@ -144,7 +147,9 @@ def refresh_super_admin(
     )
 
 
-@router.post("/country-admin/token/refresh", response_model=AccessTokenResponse)
+@router.post("/country-admin/token/refresh", response_model=AccessTokenResponse, include_in_schema=False)
+@router.post("/country-staff/token/refresh", response_model=AccessTokenResponse, include_in_schema=False)
+@router.post("/country-team/token/refresh", response_model=AccessTokenResponse, summary="Refresh a country team session")
 def refresh_country_admin(
     request: Request, response: Response, db: Database, identity: Identity, access: Access,
     refresh: StaffRefresh = None, csrf: StaffCsrf = None, csrf_header: CsrfHeader = None,
@@ -154,7 +159,7 @@ def refresh_country_admin(
     return _refresh(
         request, response, db, identity, refresh, csrf, csrf_header, AuthPortal.STAFF,
         permitted=lambda actor: bool(
-            {"COUNTRY_ADMIN", "COUNTRY_OPERATIONS"}.intersection(access.assignments.list_own_role_codes(actor))
+            {"COUNTRY_ADMIN", *COUNTRY_STAFF_ROLES}.intersection(access.assignments.list_own_role_codes(actor))
         ),
     )
 
@@ -170,23 +175,27 @@ def logout_super_admin(
     )
 
 
-@router.post("/country-admin/logout", response_model=MessageResponse)
+@router.post("/country-admin/logout", response_model=MessageResponse, include_in_schema=False)
+@router.post("/country-staff/logout", response_model=MessageResponse, include_in_schema=False)
+@router.post("/country-team/logout", response_model=MessageResponse, summary="Sign out of the country team portal")
 def logout_country_admin(
     request: Request, response: Response, db: Database, identity: Identity,
     refresh: StaffRefresh = None, csrf: StaffCsrf = None, csrf_header: CsrfHeader = None,
 ) -> MessageResponse:
-    """Revoke the current approved Country Admin browser session."""
+    """Revoke the current country staff browser session."""
     return _logout(request, response, db, identity, refresh, csrf, csrf_header, AuthPortal.STAFF)
 
 
 def require_country_staff_session(
     context: Annotated[AuthContext, Depends(require_authenticated)], identity: Identity, access: Access,
 ) -> None:
-    """Limit staff session controls to active Country Admin and Operations accounts."""
+    """Limit staff session controls to active country staff accounts."""
     require_session_portal(identity, context, AuthPortal.STAFF)
-    if not {"COUNTRY_ADMIN", "COUNTRY_OPERATIONS"}.intersection(access.assignments.list_own_role_codes(context)):
+    if not {"COUNTRY_ADMIN", *COUNTRY_STAFF_ROLES}.intersection(access.assignments.list_own_role_codes(context)):
         raise HTTPException(403, "An active country staff role is required.")
 
 
 register_session_routes(router, "/super-admin", require_admin, super_admin=True)
-register_session_routes(router, "/country-admin", require_country_staff_session)
+register_session_routes(router, "/country-team", require_country_staff_session)
+register_session_routes(router, "/country-staff", require_country_staff_session, include_in_schema=False)
+register_session_routes(router, "/country-admin", require_country_staff_session, include_in_schema=False)

@@ -73,7 +73,7 @@ from app.modules.identity.types import AuthPortal, OtpPurpose
 
 router = APIRouter(prefix="/auth", tags=["Customer authentication"], route_class=PrivateValidationRoute)
 vendor_auth_router = APIRouter(
-    prefix="/vendor", tags=["Vendor authentication"], route_class=PrivateValidationRoute,
+    prefix="/vendor", tags=["Vendor Owner & Staff — Authentication"], route_class=PrivateValidationRoute,
 )
 _VENDOR_REFRESH_COOKIE = f"{settings.AUTH_COOKIE_NAME}_vendor"
 _VENDOR_CSRF_COOKIE = f"{settings.AUTH_CSRF_COOKIE_NAME}_vendor"
@@ -498,7 +498,12 @@ def login_vendor(
     db: Annotated[Session, Depends(get_db)],
     application: Annotated[IdentityApplication, Depends(get_identity_application)],
 ) -> AccessTokenResponse:
-    """Sign in with the seller account's credentials. Customer credentials are not accepted."""
+    """Sign in to the seller portal as a vendor owner or staff member.
+
+    Invitees can use their seller session to accept and submit a staff
+    application. They receive the assigned staff permissions only after the
+    vendor owner approves the application and they sign in again.
+    """
     return login_with_password(
         payload, request, response, db, application, AuthPortal.VENDOR, country_code=payload.country_code,
     )
@@ -884,16 +889,19 @@ def _revoke_all_sessions(
 
 def register_session_routes(
     target: APIRouter, prefix: str, authorize: Callable[..., object], *, super_admin: bool = False,
+    include_in_schema: bool = True,
 ) -> None:
     """Expose the same account-owned session operations in another portal."""
     dependencies = [Depends(authorize)]
     target.add_api_route(
         f"{prefix}/sessions", list_sessions, methods=["GET"],
         response_model=list[SessionResponse], dependencies=dependencies,
+        include_in_schema=include_in_schema,
     )
     target.add_api_route(
         f"{prefix}/sessions/{{session_id}}", revoke_session, methods=["DELETE"],
         response_model=MessageResponse, dependencies=dependencies,
+        include_in_schema=include_in_schema,
     )
     def revoke_portal_sessions(
         payload: RevokeAllRequest, response: Response,
@@ -906,6 +914,7 @@ def register_session_routes(
     target.add_api_route(
         f"{prefix}/sessions/revoke-all", revoke_portal_sessions, methods=["POST"],
         response_model=MessageResponse, dependencies=dependencies, summary="Revoke all sessions",
+        include_in_schema=include_in_schema,
     )
 
 
@@ -982,7 +991,7 @@ def _cookie_scope(portal: AuthPortal, *, super_admin: bool = False) -> tuple[str
     if portal == AuthPortal.STAFF:
         return (
             f"{settings.AUTH_COOKIE_NAME}_staff", f"{settings.AUTH_CSRF_COOKIE_NAME}_staff",
-            "/api/v1/admin/country-admin",
+            "/api/v1/admin/country-team",
         )
     return settings.AUTH_COOKIE_NAME, settings.AUTH_CSRF_COOKIE_NAME, "/api/v1/auth"
 
@@ -995,28 +1004,26 @@ def _set_session_cookies(
     common = {
         "secure": settings.AUTH_COOKIE_SECURE,
         "samesite": settings.AUTH_COOKIE_SAMESITE,
-        "path": path,
         "max_age": settings.REFRESH_TOKEN_TTL_SECONDS,
     }
-    response.set_cookie(
-        refresh_name,
-        pair.refresh_token,
-        httponly=True,
-        **common,
-    )
-    response.set_cookie(
-        csrf_name,
-        csrf_token,
-        httponly=False,
-        **common,
-    )
+    for cookie_path in _session_cookie_paths(portal, path):
+        response.set_cookie(refresh_name, pair.refresh_token, httponly=True, path=cookie_path, **common)
+        response.set_cookie(csrf_name, csrf_token, httponly=False, path=cookie_path, **common)
     return csrf_token
 
 
 def _clear_session_cookies(response: Response, portal: AuthPortal, *, super_admin: bool = False) -> None:
     refresh_name, csrf_name, path = _cookie_scope(portal, super_admin=super_admin)
-    response.delete_cookie(refresh_name, path=path)
-    response.delete_cookie(csrf_name, path=path)
+    for cookie_path in _session_cookie_paths(portal, path):
+        response.delete_cookie(refresh_name, path=cookie_path)
+        response.delete_cookie(csrf_name, path=cookie_path)
+
+
+def _session_cookie_paths(portal: AuthPortal, canonical_path: str) -> tuple[str, ...]:
+    # Keep the older staff paths usable without widening cookie scope to all admin APIs.
+    if portal == AuthPortal.STAFF:
+        return canonical_path, "/api/v1/admin/country-staff", "/api/v1/admin/country-admin"
+    return (canonical_path,)
 
 
 def _require_cookie_csrf(

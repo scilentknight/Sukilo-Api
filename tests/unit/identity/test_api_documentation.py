@@ -72,7 +72,7 @@ def test_swagger_groups_step_up_with_its_verification() -> None:
     vendor_verify = paths["/api/v1/vendor/otp/verify"]["post"]
     assert tag not in vendor_verify["tags"]
     requirements = paths["/api/v1/admin/country-admin-onboarding/requirements/{country_code}"]["get"]
-    assert requirements["tags"] == ["Country Admin onboarding: review"]
+    assert requirements["tags"] == ["Super Admin — Review Country Admin Applications"]
 
 
 def test_swagger_shows_vendor_review_action_classes_where_used() -> None:
@@ -109,6 +109,22 @@ def test_swagger_prefills_vendor_approval_on_shared_otp_verification() -> None:
     assert examples["reset"]["value"]["purpose"] == "RESET"
 
 
+def test_swagger_separates_vendor_staff_applicant_and_owner_workflows() -> None:
+    """Document applicant-facing routes and keep owner routes in their own section."""
+    paths = app.openapi()["paths"]
+    root = "/api/v1/vendor/team"
+    applicant = f"{root}/onboarding/{{invitation_id}}"
+    owner = f"{root}/applications/{{invitation_id}}"
+    for path, method in (("/accept", "post"), ("", "get"), ("/evidence", "put"), ("/submit", "post")):
+        assert paths[applicant + path][method]["tags"] == ["Vendor Owner & Staff — My Application"]
+    for path, method in (("", "get"), ("/evidence", "get"), ("/decision", "post"), ("/role", "patch")):
+        assert paths[owner + path][method]["tags"] == ["Vendor Owner — Review Staff Applications"]
+    assert f"{root}/invitations/{{invitation_id}}/accept" not in paths
+    assert "/api/v1/vendor/staff/invitations" not in paths
+    assert "put" not in paths[owner + "/evidence"]
+    assert paths["/api/v1/vendor/login"]["post"]["tags"] == ["Vendor Owner & Staff — Authentication"]
+
+
 def test_swagger_groups_operations_by_workflow() -> None:
     """Keep distinct workflows easy to locate and avoid unused category headings."""
     spec = app.openapi()
@@ -123,8 +139,9 @@ def test_swagger_groups_operations_by_workflow() -> None:
         ("post", "/catalog/products/{product_id}/moderate"): "Catalog products and moderation",
         ("post", "/catalog/offers/{offer_id}/publish"): "Catalog offers",
         ("post", "/admin/super-admin/login"): "Super Admin authentication",
-        ("post", "/admin/country-admin/login"): "Country Admin authentication",
-        ("get", "/admin/country-admin-onboarding/nominee/me"): "Country Admin onboarding: applicant",
+        ("post", "/admin/country-team/login"): "Country Admin & Staff — Authentication",
+        ("get", "/admin/country-team/onboarding/me"): "Country Admin & Staff — My Application",
+        ("post", "/admin/countries/{country_code}/staff/applications"): "Country Admin — Review Staff Applications",
         ("get", "/admin/countries"): "Admin dashboards",
         ("get", "/admin/vendor-applications"): "Admin marketplace records",
         ("get", "/admin/catalog/offers"): "Admin catalog records",
@@ -135,7 +152,9 @@ def test_swagger_groups_operations_by_workflow() -> None:
     used = {tag for methods in paths.values() for op in methods.values() for tag in op["tags"]}
     assert set(declared) == used
     assert len(declared) == len(used)
-    assert declared.index("Super Admin authentication") < declared.index("Country Admin onboarding: review")
+    assert declared.index("Super Admin authentication") < declared.index("Super Admin — Review Country Admin Applications")
+    applicant = paths["/api/v1/admin/country-team/onboarding/me"]["get"]
+    assert applicant["security"] == [{"CountryOnboardingToken": []}]
     assert declared[-2:] == ["Health", "Vectors"]
 
 

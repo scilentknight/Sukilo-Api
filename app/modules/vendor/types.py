@@ -3,6 +3,17 @@
 from enum import StrEnum
 
 
+class VendorStaffRole(StrEnum):
+    """List roles a vendor owner may delegate."""
+
+    VENDOR_STAFF = "VENDOR_STAFF"
+    VENDOR_CATALOG_STAFF = "VENDOR_CATALOG_STAFF"
+    VENDOR_FULFILLMENT_STAFF = "VENDOR_FULFILLMENT_STAFF"
+    VENDOR_FINANCE_STAFF = "VENDOR_FINANCE_STAFF"
+    VENDOR_MARKETING_STAFF = "VENDOR_MARKETING_STAFF"
+    VENDOR_SUPPORT_STAFF = "VENDOR_SUPPORT_STAFF"
+
+
 class VendorType(StrEnum):
     """Represent the legal form of a seller organization."""
 

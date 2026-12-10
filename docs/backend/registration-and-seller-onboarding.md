@@ -224,6 +224,49 @@ the new password follows the signup password rules, and existing sessions are
 revoked only for the account whose password changed.
 Sign in again to continue with the new password.
 
+### Vendor staff invitations and approval
+
+In Swagger, use **Vendor Owner & Staff — My Application** for the invitee and
+**Vendor Owner — Review Staff Applications** for the vendor owner. Both use the existing
+`POST /api/v1/vendor/login` endpoint.
+
+The vendor owner sends `POST /api/v1/vendor/team/invitations` with
+`vendor_id`, `country_code`, `email`, and `role_code`. The emailed link is
+single-use and expires after seven days. Set `VENDOR_STAFF_SETUP_URL` to the
+Seller Portal's acceptance page if it differs from `/vendor/staff/accept`.
+
+1. The invitee signs in with the seller account for the invited email and
+   calls `POST /api/v1/vendor/team/onboarding/{invitation_id}/accept`.
+   Use `GET /api/v1/vendor/team/onboarding/{invitation_id}` for status and
+   any review feedback.
+2. The invitee can optionally upload proof of employment or authorization
+   as a PDF, PNG, or JPEG up to 10 MB at
+   `PUT /api/v1/vendor/team/onboarding/{invitation_id}/evidence`. Use
+   multipart form data with a `file` field. The system does not ask for a
+   government ID. Private uploads require `VENDOR_DOCUMENT_ENCRYPTION_KEY`.
+3. The invitee calls `POST /api/v1/vendor/team/onboarding/{invitation_id}/submit`.
+   Proof is not required to submit or approve.
+4. The owner lists applications with `GET /api/v1/vendor/team/applications`
+   using `vendor_id` and `country_code`. The owner reviews any submitted proof
+   and calls `POST /api/v1/vendor/team/applications/{invitation_id}/decision`
+   with `APPROVED`, `CORRECTIONS_REQUIRED`, or `REJECTED` and the current
+   `submission_revision`. Corrections and
+   rejection require a reason and allow the invitee to resubmit.
+5. The owner can change an approved role with
+   `PATCH /api/v1/vendor/team/applications/{invitation_id}/role` using
+   `role_code` and `reason`. Staff sign in again after approval or role changes.
+   To cancel an invitation or remove staff access in that market, use
+   `POST /api/v1/vendor/team/applications/{invitation_id}/revoke` with a reason.
+
+`VENDOR_CATALOG_STAFF` can write catalog drafts and make taxonomy requests,
+but cannot publish offers. `VENDOR_FULFILLMENT_STAFF` can manage warehouses.
+`VENDOR_FINANCE_STAFF`, `VENDOR_MARKETING_STAFF`, `VENDOR_SUPPORT_STAFF`, and
+generic `VENDOR_STAFF` do not yet have mapped operational permissions. The
+staff invite and role update endpoints cannot assign the `VENDOR_OWNER` role.
+
+The previous `/api/v1/vendor/staff/...` URLs still work for existing clients.
+Swagger shows the canonical `/api/v1/vendor/team/...` routes.
+
 ### Existing sellers and staff
 
 The migration preserves seller applications, vendor IDs, and staff memberships.

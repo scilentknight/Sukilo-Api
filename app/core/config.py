@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     DEBUG: bool = True
     DATABASE_URL: str
+    SUPER_ADMIN_BOOTSTRAP_DATABASE_URL: str | None = None
     FRONTEND_URL: str = "http://localhost:3000"
     QDRANT_URL: str = "http://localhost:6333"
     QDRANT_COLLECTION: str = "product_images"
@@ -84,6 +85,7 @@ class Settings(BaseSettings):
     VENDOR_DOCUMENT_ENCRYPTION_KEY: str | None = None
     COUNTRY_ADMIN_DOCUMENT_ENCRYPTION_KEY: str | None = None
     COUNTRY_ADMIN_SETUP_URL: str | None = None
+    VENDOR_STAFF_SETUP_URL: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",

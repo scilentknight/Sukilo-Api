@@ -100,10 +100,14 @@ class OnboardingRepository:
         ))
 
     def list_applications(
-        self, role_code: str, country_id: UUID | None, status: str | None, limit: int, offset: int,
+        self, role_code: str | None, country_id: UUID | None, status: str | None, limit: int, offset: int,
     ) -> list[AdminApplication]:
         """Return a stable page without loading document blobs."""
-        query = select(AdminApplication).where(AdminApplication.role_code == role_code)
+        role_filter = (
+            AdminApplication.role_code == role_code if role_code is not None
+            else AdminApplication.role_code != "COUNTRY_ADMIN"
+        )
+        query = select(AdminApplication).where(role_filter)
         if country_id is not None:
             query = query.where(AdminApplication.country_id == country_id)
         if status is not None:

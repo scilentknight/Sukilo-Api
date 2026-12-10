@@ -32,6 +32,7 @@ class StaffInvitationNotification:
 
     destination: str
     setup_url: str
+    vendor_staff: bool = False
 
 
 class NotificationSender(Protocol):

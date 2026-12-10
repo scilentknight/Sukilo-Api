@@ -71,13 +71,22 @@ def _security_message(notification: SecurityNotification, sender: str) -> EmailM
 
 def _staff_invitation(notification: StaffInvitationNotification, sender: str) -> EmailMessage:
     message = EmailMessage()
-    message["Subject"] = "Set up your Sukilo Country Admin account"
+    message["Subject"] = (
+        "Join a Sukilo vendor team" if notification.vendor_staff else "Set up your Sukilo Country Admin account"
+    )
     message["From"] = sender
     message["To"] = notification.destination
-    message.set_content(
-        f"Set your password: {notification.setup_url}\n\n"
-        "This one-time link expires after 24 hours. Admin access requires document approval."
-    )
+    if notification.vendor_staff:
+        message.set_content(
+            f"Accept your vendor staff invitation: {notification.setup_url}\n\n"
+            "Sign in with the seller account for this email. This one-time link expires after seven days. "
+            "Staff access begins after the vendor owner approves your application."
+        )
+    else:
+        message.set_content(
+            f"Set your password: {notification.setup_url}\n\n"
+            "This one-time link expires after 24 hours. Admin access requires document approval."
+        )
     return message
 
 

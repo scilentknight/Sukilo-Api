@@ -63,9 +63,13 @@ class OnboardingService:
         """Create a pending staff identity and send its single-use setup link."""
         return self._invite(actor, payload, AppointmentRole.COUNTRY_ADMIN)
 
-    def invite_operations(self, actor: AuthContext, payload: InviteCountryAdminRequest) -> AdminApplication:
-        """Invite a Country Operations nominee within an authorized market."""
-        return self._invite(actor, payload, AppointmentRole.COUNTRY_OPERATIONS)
+    def invite_staff(
+        self, actor: AuthContext, payload: InviteCountryAdminRequest, role: AppointmentRole,
+    ) -> AdminApplication:
+        """Invite a nominee into a non-admin country staff role."""
+        if role == AppointmentRole.COUNTRY_ADMIN:
+            raise _bad_state("Country Admin invitations require a Super Admin.")
+        return self._invite(actor, payload, role)
 
     def _invite(
         self, actor: AuthContext, payload: InviteCountryAdminRequest, role: AppointmentRole,
@@ -91,7 +95,7 @@ class OnboardingService:
 
     def resend(
         self, application_id: UUID, *, country_id: UUID | None = None,
-        role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
+        role: AppointmentRole | None = AppointmentRole.COUNTRY_ADMIN,
     ) -> AdminApplication:
         """Rotate an unaccepted invitation and invalidate its previous link."""
         row = self.get(application_id, lock=True, role=role, country_id=country_id)
@@ -207,11 +211,13 @@ class OnboardingService:
 
     def get(
         self, application_id: UUID, *, lock: bool = False, country_id: UUID | None = None,
-        role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
+        role: AppointmentRole | None = AppointmentRole.COUNTRY_ADMIN,
     ) -> AdminApplication:
         """Load an appointment for a caller already authorized to review it."""
         row = self.repository.application(application_id, lock=lock)
-        if row is None or row.role_code != role or (country_id is not None and row.country_id != country_id):
+        if row is None or (country_id is not None and row.country_id != country_id):
+            raise OnboardingError(404, "ADMIN_APPLICATION_NOT_FOUND", "Staff application was not found.")
+        if row.role_code != role and (role is not None or row.role_code == AppointmentRole.COUNTRY_ADMIN):
             raise OnboardingError(404, "ADMIN_APPLICATION_NOT_FOUND", "Staff application was not found.")
         return row
 
@@ -242,7 +248,7 @@ class OnboardingService:
 
     def list(
         self, country_code: str | None, status: ApplicationStatus | None, limit: int, offset: int,
-        *, role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
+        *, role: AppointmentRole | None = AppointmentRole.COUNTRY_ADMIN,
     ) -> list[ApplicationResponse]:
         """Return a review queue filtered by market and application status."""
         try:
@@ -256,7 +262,7 @@ class OnboardingService:
 
     def document(
         self, application_id: UUID, document_id: UUID, *, country_id: UUID | None = None,
-        role: AppointmentRole = AppointmentRole.COUNTRY_ADMIN,
+        role: AppointmentRole | None = AppointmentRole.COUNTRY_ADMIN,
     ) -> tuple[str, bytes]:
         """Read only submitted private evidence for the selected application."""
         row = self.get(application_id, role=role, country_id=country_id)
@@ -285,8 +291,8 @@ class OnboardingService:
             scope=ResourceScope(ScopeType.COUNTRY, row.country_id, row.country_id, None),
             valid_from=None, valid_to=None, step_up_token=step_up_token,
         )
-        if row.role_code == AppointmentRole.COUNTRY_OPERATIONS:
-            assignments.grant_onboarded_country_operations(command)
+        if row.role_code != AppointmentRole.COUNTRY_ADMIN:
+            assignments.grant_onboarded_country_staff(command)
         else:
             assignments.grant_assignment(command)
 
@@ -307,8 +313,8 @@ class OnboardingService:
             if (
                 previous is None or previous.status != ApplicationStatus.REJECTED
                 or account.status != AccountStatus.PENDING
-                or previous.role_code != role
-                or (role == AppointmentRole.COUNTRY_OPERATIONS and previous.country_id != country_id)
+                or ((role == AppointmentRole.COUNTRY_ADMIN) != (previous.role_code == AppointmentRole.COUNTRY_ADMIN))
+                or (role != AppointmentRole.COUNTRY_ADMIN and previous.country_id != country_id)
             ):
                 raise _staff_conflict()
             previous.session_digest = None
@@ -326,6 +332,25 @@ class OnboardingService:
         account.phone_verified_at = None
         self.identity.accounts.flush()
         return account
+
+    def replace_staff_role(
+        self, actor: AuthContext, row: AdminApplication, new_role: AppointmentRole, reason: str,
+        assignments: AssignmentService, step_up_token: str,
+    ) -> None:
+        """Replace an approved non-admin appointment role without reopening evidence."""
+        if (
+            row.status != ApplicationStatus.APPROVED or actor.user_id == row.user_id
+            or AppointmentRole.COUNTRY_ADMIN in {row.role_code, new_role}
+        ):
+            raise _bad_state("Only approved country staff appointments can change roles.")
+        command = GrantAssignment(
+            actor=actor, target_user_id=row.user_id, role_code=new_role,
+            scope=ResourceScope(ScopeType.COUNTRY, row.country_id, row.country_id, None),
+            valid_from=None, valid_to=None, step_up_token=step_up_token,
+        )
+        assignments.replace_onboarded_country_staff_role(command, row.role_code, reason)
+        row.role_code = new_role
+        row.updated_at = self.identity.clock()
 
     def _send_invitation(self, row: AdminApplication, account: UserAccount) -> None:
         sender = getattr(self.identity.notifications, "send_staff_invitation", None)

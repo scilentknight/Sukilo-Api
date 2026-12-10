@@ -23,6 +23,7 @@ from app.modules.access.service import AssignmentConflictError, AssignmentError
 from app.modules.admin.onboarding_evidence import EvidenceUpload, OnboardingError
 from app.modules.admin.onboarding_repository import OnboardingRepository
 from app.modules.admin.onboarding_schemas import (
+    ChangeCountryStaffRoleRequest,
     AcceptInvitationRequest,
     ApplicationDetail,
     ApplicationResponse,
@@ -32,7 +33,7 @@ from app.modules.admin.onboarding_schemas import (
     InviteCountryAdminRequest,
     NomineeSessionResponse,
     ReviewCountryAdminRequest,
-    StaffContactRequest,
+    InviteCountryStaffRequest,
 )
 from app.modules.admin.onboarding_service import OnboardingService
 from app.modules.identity.application import IdentityApplication
@@ -89,7 +90,10 @@ staff_router = APIRouter(
     prefix="/admin/countries/{country_code}/staff", tags=["Country staff onboarding"],
     route_class=OnboardingRoute, responses=router.responses,
 )
-_OPERATIONS = AppointmentRole.COUNTRY_OPERATIONS
+applicant_router = APIRouter(
+    tags=["Country Admin & Staff — My Application"],
+    route_class=OnboardingRoute, responses=router.responses,
+)
 _INVITATION_RESPONSES = {
     503: {"description": "Invitation email could not be delivered or is not configured."},
 }
@@ -104,7 +108,7 @@ _EVIDENCE_DOWNLOAD_RESPONSES = {
     404: {"description": "No matching submitted document belongs to this application."},
 }
 _onboarding_bearer = HTTPBearer(
-    scheme_name="CountryAdminOnboarding", auto_error=False,
+    scheme_name="CountryOnboardingToken", auto_error=False,
     description="Paste the onboarding_token from Accept Invitation or Country Admin login. It is not an IAM access token.",
 )
 Database = Annotated[Session, Depends(get_db)]
@@ -236,12 +240,12 @@ StaffMarket = Annotated[tuple[AuthContext, CountryReference], Depends(require_st
 
 @staff_router.post("/applications", status_code=201, responses=_INVITATION_RESPONSES)
 def invite_country_staff(
-    payload: StaffContactRequest, scope: StaffMarket, service: Onboarding, db: Database,
+    payload: InviteCountryStaffRequest, scope: StaffMarket, service: Onboarding, db: Database,
 ) -> ApplicationResponse:
-    """Invite a Country Operations staff member and email a one-time setup link."""
+    """Invite staff into a selected role and email a one-time setup link."""
     actor, country = scope
-    invitation = InviteCountryAdminRequest(country_code=country.code, **payload.model_dump())
-    result = service.summary(service.invite_operations(actor, invitation))
+    invitation = InviteCountryAdminRequest(country_code=country.code, **payload.model_dump(exclude={"role_code"}))
+    result = service.summary(service.invite_staff(actor, invitation, AppointmentRole(payload.role_code)))
     db.commit()
     return result
 
@@ -253,16 +257,16 @@ def list_country_staff(
     limit: Annotated[int, Query(ge=1, le=100, description="Maximum returned applications.")] = 25,
     offset: Annotated[int, Query(ge=0, description="Number of applications to skip.")] = 0,
 ) -> list[ApplicationResponse]:
-    """List only Country Operations appointments in the assigned market."""
+    """List non-admin staff appointments in the assigned market."""
     _, country = scope
-    return service.list(country.code, status, limit, offset, role=_OPERATIONS)
+    return service.list(country.code, status, limit, offset, role=None)
 
 
 @staff_router.get("/applications/{application_id}")
 def read_country_staff(application_id: ApplicationId, scope: StaffMarket, service: Onboarding) -> ApplicationDetail:
     """Read a staff application, pinned checklist, and prior decisions."""
     _, country = scope
-    return service.detail(service.get(application_id, role=_OPERATIONS, country_id=country.country_id))
+    return service.detail(service.get(application_id, role=None, country_id=country.country_id))
 
 
 @staff_router.post("/applications/{application_id}/resend-invitation")
@@ -271,7 +275,7 @@ def resend_country_staff_invitation(
 ) -> ApplicationResponse:
     """Replace an unaccepted staff invitation link."""
     _, country = scope
-    result = service.summary(service.resend(application_id, role=_OPERATIONS, country_id=country.country_id))
+    result = service.summary(service.resend(application_id, role=None, country_id=country.country_id))
     db.commit()
     return result
 
@@ -286,7 +290,7 @@ def download_country_staff_evidence(
     """Download submitted staff evidence from the assigned market."""
     _, country = scope
     media_type, content = service.document(
-        application_id, document_id, role=_OPERATIONS, country_id=country.country_id,
+        application_id, document_id, role=None, country_id=country.country_id,
     )
     return _evidence_download(document_id, media_type, content)
 
@@ -299,21 +303,41 @@ def review_country_staff(
         alias="X-Step-Up-Grant", description="Required on approval; use the grant for iam.assignment.grant.",
     )] = None,
 ) -> ApplicationDetail:
-    """Approve, request corrections, or reject a submitted Country Operations appointment.
+    """Approve, request corrections, or reject a submitted country staff appointment.
 
     To approve, complete Step-up verification as the Country Admin who is
     submitting the decision and use the grant for `iam.assignment.grant`.
     To request corrections or reject, enter a reason the applicant can act on.
     """
     actor, country = scope
-    row = service.get(application_id, lock=True, role=_OPERATIONS, country_id=country.country_id)
+    row = service.get(application_id, lock=True, role=None, country_id=country.country_id)
     service.decide(actor, row, payload, access.assignments, step_up)
     db.commit()
     access.assignments.commit_invalidations()
     return service.detail(row)
 
 
-@router.post("/nominee/accept")
+@staff_router.patch("/applications/{application_id}/role")
+def change_country_staff_role(
+    application_id: ApplicationId, payload: ChangeCountryStaffRoleRequest, scope: StaffMarket,
+    service: Onboarding, db: Database, access: Access,
+    step_up: Annotated[str, Header(
+        alias="X-Step-Up-Grant", description="Fresh step-up grant for `iam.assignment.grant`.",
+    )],
+) -> ApplicationResponse:
+    """Replace an approved staff member's role in the assigned country."""
+    actor, country = scope
+    row = service.get(application_id, lock=True, role=None, country_id=country.country_id)
+    service.replace_staff_role(
+        actor, row, AppointmentRole(payload.role_code), payload.reason, access.assignments, step_up,
+    )
+    db.commit()
+    access.assignments.commit_invalidations()
+    return service.summary(row)
+
+
+@router.post("/nominee/accept", include_in_schema=False)
+@applicant_router.post("/accept", summary="Accept a country staff invitation")
 def accept_country_admin_invitation(
     payload: AcceptInvitationRequest, service: Onboarding, db: Database,
 ) -> NomineeSessionResponse:
@@ -323,7 +347,8 @@ def accept_country_admin_invitation(
     return result
 
 
-@router.get("/nominee/me")
+@router.get("/nominee/me", include_in_schema=False)
+@applicant_router.get("/me", summary="View your country staff onboarding checklist")
 def read_country_admin_nominee(service: Onboarding, credentials: NomineeToken) -> ApplicationDetail:
     """Read the nominee's own checklist, submission status, and review reasons."""
     return service.detail(service.nominee(_credential(credentials)), nominee=True)
@@ -337,7 +362,8 @@ async def read_nominee_upload(
     return await parse_country_admin_upload(request)
 
 
-@router.post("/nominee/documents", status_code=201, openapi_extra=country_admin_upload_openapi(), responses={
+@router.post("/nominee/documents", status_code=201, include_in_schema=False)
+@applicant_router.post("/documents", status_code=201, openapi_extra=country_admin_upload_openapi(), responses={
     413: {"description": "The upload exceeded the 10 MiB limit."},
     415: {"description": "Use multipart/form-data with a PDF, JPEG, or PNG file."},
 })
@@ -352,11 +378,12 @@ def upload_country_admin_document(
     return result
 
 
-@router.post("/nominee/submit")
+@router.post("/nominee/submit", include_in_schema=False)
+@applicant_router.post("/submit", summary="Submit your country staff application")
 def submit_country_admin_evidence(
     service: Onboarding, credentials: NomineeToken, db: Database,
 ) -> ApplicationDetail:
-    """Validate the checklist and lock this revision for Super Admin review."""
+    """Validate the checklist and submit it to the authorized reviewer."""
     row = service.nominee(_credential(credentials), lock=True)
     service.submit(row)
     db.commit()

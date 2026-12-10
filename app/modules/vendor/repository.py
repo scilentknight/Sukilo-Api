@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session, load_only
 
 from app.modules.vendor.models import (
@@ -18,6 +18,7 @@ from app.modules.vendor.models import (
     Warehouse,
 )
 from app.modules.vendor.types import OnboardingStatus
+from app.modules.vendor.models.private_document_file import PrivateStaffProof
 
 
 class VendorRepository:
@@ -307,11 +308,39 @@ class VendorRepository:
             VendorInvitation.vendor_id == vendor_id,
             VendorInvitation.country_id == country_id,
             VendorInvitation.email == email,
-            VendorInvitation.accepted_at.is_(None),
             VendorInvitation.revoked_at.is_(None),
-            VendorInvitation.expires_at > now,
+            or_(
+                (VendorInvitation.accepted_at.is_(None)) & (VendorInvitation.expires_at > now),
+                VendorInvitation.review_status.in_(("DRAFT", "SUBMITTED", "CORRECTIONS_REQUIRED", "REJECTED", "APPROVED")),
+            ),
         )
-        return self.db.scalar(statement)
+        return self.db.scalar(statement.limit(1))
+
+    def list_staff_applications(
+        self, vendor_id: UUID, country_id: UUID, limit: int, offset: int,
+    ) -> list[VendorInvitation]:
+        """List only applications in one vendor and country."""
+        query = select(VendorInvitation).where(
+            VendorInvitation.vendor_id == vendor_id, VendorInvitation.country_id == country_id,
+            VendorInvitation.staff_role_code.is_not(None), VendorInvitation.revoked_at.is_(None),
+        ).order_by(VendorInvitation.created_at.desc(), VendorInvitation.invitation_id)
+        return list(self.db.scalars(query.offset(offset).limit(limit)))
+
+    def replace_staff_evidence(self, row: VendorInvitation, new_key: str) -> None:
+        """Attach new private evidence and remove the superseded file atomically."""
+        self.db.flush()
+        old_key = row.evidence_storage_key
+        row.evidence_storage_key = new_key
+        if old_key is not None:
+            self.db.flush()
+            self.db.execute(delete(PrivateStaffProof).where(PrivateStaffProof.storage_key == old_key))
+
+    def revoke_staff_applications(self, vendor_id: UUID, country_id: UUID, user_id: UUID, now: datetime) -> None:
+        """Close old applications so a removed member cannot be reactivated through them."""
+        self.db.execute(update(VendorInvitation).where(
+            VendorInvitation.vendor_id == vendor_id, VendorInvitation.country_id == country_id,
+            VendorInvitation.user_id == user_id, VendorInvitation.revoked_at.is_(None),
+        ).values(revoked_at=now))
 
     def get_store_for_vendor_country(
         self,

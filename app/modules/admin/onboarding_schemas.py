@@ -35,6 +35,16 @@ class AppointmentRole(StrEnum):
 
     COUNTRY_ADMIN = "COUNTRY_ADMIN"
     COUNTRY_OPERATIONS = "COUNTRY_OPERATIONS"
+    COUNTRY_CATALOG_MODERATOR = "COUNTRY_CATALOG_MODERATOR"
+    COUNTRY_FINANCE = "COUNTRY_FINANCE"
+    COUNTRY_MARKETING = "COUNTRY_MARKETING"
+    MODERATOR_SUPPORT = "MODERATOR_SUPPORT"
+
+
+CountryStaffRole = Literal[
+    "COUNTRY_OPERATIONS", "COUNTRY_CATALOG_MODERATOR", "COUNTRY_FINANCE",
+    "COUNTRY_MARKETING", "MODERATOR_SUPPORT",
+]
 
 
 class StaffContactRequest(BaseModel):
@@ -49,6 +59,23 @@ class StaffContactRequest(BaseModel):
         pattern=r"^\+[1-9][0-9]{6,14}$", description="Contact number in international E.164 format.",
         examples=["+9779801234567"],
     )
+
+
+class InviteCountryStaffRequest(StaffContactRequest):
+    """Invite a nominee into a country-scoped staff role."""
+
+    role_code: CountryStaffRole = Field(
+        default="COUNTRY_OPERATIONS", description="Country staff role to grant after approval.",
+    )
+
+
+class ChangeCountryStaffRoleRequest(BaseModel):
+    """Replace one approved staff appointment role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role_code: CountryStaffRole = Field(description="New role in the staff member's existing country.")
+    reason: str = Field(min_length=1, max_length=500, description="Reason for the audited role change.")
 
 
 class InviteCountryAdminRequest(StaffContactRequest):
@@ -70,7 +97,7 @@ class AcceptInvitationRequest(BaseModel):
 class NomineeSessionResponse(BaseModel):
     """Return a short-lived token usable only on Country Admin nominee routes."""
 
-    onboarding_token: str = Field(repr=False, description="Paste into Swagger's CountryAdminOnboarding authorization.")
+    onboarding_token: str = Field(repr=False, description="Paste into Swagger's CountryOnboardingToken authorization.")
     expires_at: datetime
     application_id: UUID
 

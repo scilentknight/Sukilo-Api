@@ -14,6 +14,7 @@ from app.core.database_context import (
     bind_database_context,
 )
 from app.core.transactions import DatabaseTransaction
+from app.modules.access.catalog import COUNTRY_STAFF_ROLES
 from app.modules.access.models import Permission, Role, UserRoleAssignment
 from app.modules.access.policies import (
     AuthorizationRequest,
@@ -190,7 +191,7 @@ class AssignmentService:
         """Return the highest supported active staff role in the requested country."""
         self._bind_self_user(verified_user_id, None)
         now = self.clock()
-        for role_code in ("COUNTRY_ADMIN", "COUNTRY_OPERATIONS"):
+        for role_code in ("COUNTRY_ADMIN", *COUNTRY_STAFF_ROLES):
             if self.repository.has_country_admin_scope(verified_user_id, country_id, now, role_code=role_code):
                 return role_code
         return None
@@ -233,13 +234,13 @@ class AssignmentService:
 
     def grant_assignment(self, command: GrantAssignment) -> AssignmentView:
         """Grant one scoped role assignment."""
-        return self._grant_assignment(command, onboarded_operations=False)
+        return self._grant_assignment(command, onboarded_staff=False)
 
-    def grant_onboarded_country_operations(self, command: GrantAssignment) -> AssignmentView:
-        """Grant Country Operations through a reviewed staff appointment only."""
-        return self._grant_assignment(command, onboarded_operations=True)
+    def grant_onboarded_country_staff(self, command: GrantAssignment) -> AssignmentView:
+        """Grant a staff role through a reviewed country appointment only."""
+        return self._grant_assignment(command, onboarded_staff=True)
 
-    def _grant_assignment(self, command: GrantAssignment, *, onboarded_operations: bool) -> AssignmentView:
+    def _grant_assignment(self, command: GrantAssignment, *, onboarded_staff: bool) -> AssignmentView:
         now = self.clock()
         self._bind_self(command.actor)
         _validate_grant_command(command, now)
@@ -256,10 +257,10 @@ class AssignmentService:
             command.scope,
             projections,
         )
-        if onboarded_operations:
+        if onboarded_staff:
             country_id = command.scope.country_id
             if (
-                command.role_code != "COUNTRY_OPERATIONS"
+                command.role_code not in COUNTRY_STAFF_ROLES
                 or country_id is None or command.scope.scope_type != ScopeType.COUNTRY
                 or command.scope.scope_id != country_id or command.scope.vendor_id is not None
                 or not self.repository.has_country_admin_scope(command.actor.user_id, country_id, now)
@@ -302,6 +303,28 @@ class AssignmentService:
         )
         return _view(assignment, role.code)
 
+    def replace_onboarded_country_staff_role(
+        self, command: GrantAssignment, old_role: str, reason: str,
+    ) -> None:
+        """Replace a verified staff role atomically without delegating administrator access."""
+        country_id = command.scope.country_id
+        if (
+            country_id is None or old_role not in COUNTRY_STAFF_ROLES or old_role == command.role_code
+            or not reason.strip()
+        ):
+            raise AssignmentValidationError("Select a different country staff role and enter a reason.")
+        self.grant_onboarded_country_staff(command)
+        now = self.clock()
+        self._bind_operator(command.actor, country_id, "IAM_ASSIGNMENT_REVOKE")
+        assignment_id = self.repository.country_assignment_id(command.target_user_id, country_id, now, old_role)
+        if assignment_id is None:
+            raise AssignmentNotFoundError("The previous staff role is not active.")
+        previous = self.repository.get_assignment_for_update(assignment_id)
+        if previous is None or previous.revoked_at is not None:
+            raise AssignmentNotFoundError("The previous staff role is not active.")
+        revoke = RevokeAssignment(command.actor, assignment_id, reason, command.step_up_token, country_id)
+        self._record_revocation(revoke, previous, old_role, command.scope, now)
+
     def revoke_assignment(self, command: RevokeAssignment) -> AssignmentView:
         """Revoke one scoped role assignment."""
         reason = command.reason.strip()
@@ -343,13 +366,19 @@ class AssignmentService:
             permissions,
             projections,
         )
-        target = self._lock_active_account(assignment.user_id)
         self._consume_step_up(command, "iam.assignment.revoke")
+        return self._record_revocation(command, assignment, role_code, scope, now)
+
+    def _record_revocation(
+        self, command: RevokeAssignment, assignment: UserRoleAssignment, role_code: str,
+        scope: ResourceScope, now: datetime,
+    ) -> AssignmentView:
+        target = self._lock_active_account(assignment.user_id)
         previous_version = target.auth_version
         target.auth_version += 1
         assignment.revoked_at = now
         assignment.revoked_by = command.actor.user_id
-        assignment.revocation_reason = reason
+        assignment.revocation_reason = command.reason.strip()
         assignment.version += 1
         self.repository.flush()
         self._stage_revoked(command, assignment, role_code, scope)

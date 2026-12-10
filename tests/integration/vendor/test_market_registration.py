@@ -513,7 +513,7 @@ def test_country_admin_invitation_review_and_scoped_login(
     assert client.post(f"{API}/auth/login", json=staff_login).status_code == 401
     assert client.get(f"{prefix}/applications", headers=nominee).status_code == 401
     assert client.post(f"{prefix}/nominee/submit", headers=nominee).status_code == 409
-    first = _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\nsynthetic first test document")
+    first = _submit_staff_evidence(client, f"{prefix}/nominee", nominee, b"%PDF-1.7\nsynthetic first test document")
     document_url = f"{path}/documents/{first}"
     assert client.get(document_url, headers=nominee).status_code == 401
     assert client.get(document_url, headers=admin).content == b"%PDF-1.7\nsynthetic first test document"
@@ -525,7 +525,7 @@ def test_country_admin_invitation_review_and_scoped_login(
         "Upload a readable copy."
     )
     assert client.post(f"{prefix}/nominee/submit", headers=nominee).status_code == 409
-    _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\nsynthetic replacement")
+    _submit_staff_evidence(client, f"{prefix}/nominee", nominee, b"%PDF-1.7\nsynthetic replacement")
     previous = {"submission_revision": 1, "decision": "APPROVED"}
     assert client.post(f"{path}/decision", headers=admin, json=previous).status_code == 409
     approval = {**previous, "submission_revision": 2}
@@ -597,7 +597,7 @@ def test_rejected_nominee_can_resubmit_or_receive_a_new_invitation(
     assert client.get(f"{prefix}/nominee/me", headers=old).status_code == 401
     nominee = {"Authorization": f"Bearer {resumed.json()['onboarding_token']}"}
     app_id = initial.json()["application_id"]
-    _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\nsynthetic rejected document")
+    _submit_staff_evidence(client, f"{prefix}/nominee", nominee, b"%PDF-1.7\nsynthetic rejected document")
     review = client.post(f"{prefix}/applications/{app_id}/decision", headers=admin, json={
         "decision": "REJECTED", "submission_revision": 1, "reason": "Identity could not be verified.",
     })
@@ -611,7 +611,7 @@ def test_rejected_nominee_can_resubmit_or_receive_a_new_invitation(
     assert rejected["status"] == "REJECTED"
     assert rejected["decisions"][0]["reason"] == "Identity could not be verified."
     assert client.post(f"{prefix}/nominee/submit", headers=nominee).status_code == 409
-    _submit_staff_evidence(client, prefix, nominee, b"%PDF-1.7\ncorrected evidence after rejection")
+    _submit_staff_evidence(client, f"{prefix}/nominee", nominee, b"%PDF-1.7\ncorrected evidence after rejection")
     assert client.get(f"{prefix}/nominee/me", headers=nominee).json()["submission_revision"] == 2
     second_review = client.post(f"{prefix}/applications/{app_id}/decision", headers=admin, json={
         "decision": "REJECTED", "submission_revision": 2, "reason": "Identity is still unreadable.",
@@ -630,27 +630,28 @@ def _exercise_country_staff_onboarding(
     """Keep delegated Country Operations onboarding scoped and isolated."""
     email = "country-operations@example.com"
     admin = f"{API}/admin"
-    nominee_url = f"{admin}/country-admin-onboarding/nominee"
+    nominee_url = f"{admin}/country-team/onboarding"
     review_url = f"{admin}/countries/NP/staff/applications"
     contact = {"first_name": "Asha", "last_name": "Test", "email": email, "phone_e164": "+9779801234561"}
     assert client.post(review_url.replace("/NP/", "/AE/"), json=contact, headers=manager).status_code == 403
     assert client.post(review_url, json={**contact, "role_code": "COUNTRY_ADMIN"}, headers=manager).status_code == 422
-    invited = client.post(review_url, json=contact, headers=manager)
+    invited = client.post(review_url, json={**contact, "role_code": "COUNTRY_CATALOG_MODERATOR"}, headers=manager)
     assert invited.status_code == 201, invited.text
     row = invited.json()
-    assert row["role_code"] == "COUNTRY_OPERATIONS"
+    assert row["role_code"] == "COUNTRY_CATALOG_MODERATOR"
     path = f"{review_url}/{row['application_id']}"
     assert client.get(f"{admin}/country-admin-onboarding/applications/{row['application_id']}",
                       headers=super_admin).status_code == 404
     assert client.get(review_url, headers=manager).json()[0]["application_id"] == row["application_id"]
     accepted = client.post(f"{nominee_url}/accept", json=_staff_setup_link(outbox))
     assert accepted.status_code == 200, accepted.text
-    login_url = f"{admin}/country-admin/login"
+    login_url = f"{admin}/country-team/login"
     credentials = {"identifier": email, "password": PASSWORD, "country_code": "NP"}
     pending = client.post(login_url, json=credentials)
     assert pending.status_code == 200, pending.text
     nominee = {"Authorization": f"Bearer {pending.json()['onboarding_token']}"}
-    document = _submit_staff_evidence(client, f"{admin}/country-admin-onboarding", nominee, b"%PDF-1.7\nstaff")
+    assert client.get(f"{admin}/country-staff/onboarding/me", headers=nominee).status_code == 200
+    document = _submit_staff_evidence(client, nominee_url, nominee, b"%PDF-1.7\nstaff")
     assert client.get(f"{path}/documents/{document}", headers=manager).content == b"%PDF-1.7\nstaff"
     approval = {"decision": "APPROVED", "submission_revision": 1}
     assert client.post(f"{path}/decision", json=approval, headers=manager).status_code == 422
@@ -659,13 +660,18 @@ def _exercise_country_staff_onboarding(
     })
     assert corrections.status_code == 200, corrections.text
     assert client.get(f"{nominee_url}/me", headers=nominee).json()["status"] == "CORRECTIONS_REQUIRED"
-    _submit_staff_evidence(client, f"{admin}/country-admin-onboarding", nominee, b"%PDF-1.7\ncorrected staff")
+    _submit_staff_evidence(client, nominee_url, nominee, b"%PDF-1.7\ncorrected staff")
     approval["submission_revision"] = 2
     elevated = {**manager, "X-Step-Up-Grant": _approval_grant(client, manager)}
     approved = client.post(f"{path}/decision", json=approval, headers=elevated)
     assert approved.status_code == 200, approved.text
     assert client.get(f"{nominee_url}/me", headers=nominee).status_code == 401
     assert client.post(login_url, json={**credentials, "country_code": "AE"}).status_code == 401
+    change = {"role_code": "COUNTRY_OPERATIONS", "reason": "Move the employee to seller review."}
+    grant = {**manager, "X-Step-Up-Grant": _approval_grant(client, manager)}
+    changed = client.patch(f"{path}/role", json=change, headers=grant)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["role_code"] == "COUNTRY_OPERATIONS"
     with TestClient(client.app, base_url="https://testserver", client=("198.51.100.40", 50000)) as staff_client:
         signed_in = staff_client.post(login_url, json=credentials)
         assert signed_in.status_code == 200, signed_in.text
@@ -677,12 +683,18 @@ def _exercise_country_staff_onboarding(
         refresh_headers = {"Origin": settings.FRONTEND_URL, "X-CSRF-Token": signed_in.json()["csrf_token"]}
         refreshed = staff_client.post(f"{admin}/country-admin/token/refresh", headers=refresh_headers)
         assert refreshed.status_code == 200, refreshed.text
+        refresh_headers["X-CSRF-Token"] = refreshed.json()["csrf_token"]
+        refreshed = staff_client.post(f"{admin}/country-staff/token/refresh", headers=refresh_headers)
+        assert refreshed.status_code == 200, refreshed.text
+        refresh_headers["X-CSRF-Token"] = refreshed.json()["csrf_token"]
+        refreshed = staff_client.post(f"{admin}/country-team/token/refresh", headers=refresh_headers)
+        assert refreshed.status_code == 200, refreshed.text
         return {"Authorization": f"Bearer {refreshed.json()['access_token']}"}
 
 
 def _exercise_staff_session(client: TestClient, csrf: str) -> None:
     """Rotate and revoke the staff cookie without relying on customer cookies."""
-    path = f"{API}/admin/country-admin"
+    path = f"{API}/admin/country-team"
     headers = {"Origin": settings.FRONTEND_URL, "X-CSRF-Token": csrf}
     refreshed = client.post(f"{path}/token/refresh", headers=headers)
     assert refreshed.status_code == 200, refreshed.text
@@ -737,14 +749,14 @@ def _staff_setup_link(outbox: Path) -> dict[str, str]:
             "new_password": PASSWORD}
 
 
-def _submit_staff_evidence(client: TestClient, prefix: str, headers: dict[str, str], content: bytes) -> str:
+def _submit_staff_evidence(client: TestClient, applicant_url: str, headers: dict[str, str], content: bytes) -> str:
     """Upload a supported private file and freeze the current revision."""
     uploaded = client.post(
-        f"{prefix}/nominee/documents", headers=headers, data={"document_code": "NP_NATIONAL_ID"},
+        f"{applicant_url}/documents", headers=headers, data={"document_code": "NP_NATIONAL_ID"},
         files={"file": ("sample.pdf", content, "application/pdf")},
     )
     assert uploaded.status_code == 201, uploaded.text
-    submitted = client.post(f"{prefix}/nominee/submit", headers=headers)
+    submitted = client.post(f"{applicant_url}/submit", headers=headers)
     assert submitted.status_code == 200, submitted.text
     return uploaded.json()["document_id"]
 
@@ -1016,6 +1028,83 @@ def test_company_application_enforces_private_country_policy(
         stored = connection.execute(text("SELECT content, encrypted FROM vendor.private_document_file")).all()
         assert stored and all(row.encrypted and bytes(row.content) != sample for row in stored)
     _exercise_seller_rejection_and_resubmission(client, market_database, headers, application["vendor_country_id"])
+    _exercise_vendor_staff_review(client, seller, application["vendor_id"])
+
+
+def _exercise_vendor_staff_review(client: TestClient, email: str, vendor_id: str) -> None:
+    """Keep staff approval and optional evidence limited to one vendor and country."""
+    owner = _login(client, email, vendor=True)
+    nominee_email = "vendor-staff-review@example.com"
+    assert _verify(client, _register(client, nominee_email, vendor=True), "REGISTER", vendor=True).status_code == 200
+    nominee = _login(client, nominee_email, vendor=True)
+    root = f"{API}/vendor/team"
+    invite = {
+        "vendor_id": vendor_id, "country_code": "NP", "email": nominee_email,
+        "role_code": "VENDOR_CATALOG_STAFF",
+    }
+    created = client.post(f"{root}/invitations", headers=owner, json=invite)
+    assert created.status_code == 201, created.text
+    body = created.json()
+    url = f"{root}/applications/{body['invitation_id']}"
+    applicant_url = f"{root}/onboarding/{body['invitation_id']}"
+    accepted = client.post(
+        f"{applicant_url}/accept", headers=nominee, json={"token": body["token"]},
+    )
+    assert accepted.status_code == 204, accepted.text
+    assert client.get(f"{API}/access/me", headers=nominee).json()["roles"] == []
+    assert client.get(applicant_url, headers=nominee).json()["review_status"] == "DRAFT"
+    assert client.post(f"{applicant_url}/submit", headers=nominee).json()["has_evidence"] is False
+    approval = {"decision": "APPROVED", "submission_revision": 1}
+    assert client.post(f"{url}/decision", headers=nominee, json=approval).status_code == 403
+    correction = {
+        "decision": "CORRECTIONS_REQUIRED", "submission_revision": 1,
+        "reason": "Add the employment letter if available.",
+    }
+    assert client.post(f"{url}/decision", headers=owner, json=correction).status_code == 200
+    proof = b"%PDF-1.7\nsynthetic employment letter"
+    upload = client.put(
+        f"{applicant_url}/evidence", headers=nominee, files={"file": ("letter.pdf", proof, "application/pdf")},
+    )
+    assert upload.status_code == 200, upload.text
+    assert client.get(f"{applicant_url}/evidence", headers=nominee).content == proof
+    assert client.post(f"{applicant_url}/submit", headers=nominee).status_code == 200
+    assert client.get(f"{url}/evidence", headers=owner).content == proof
+    assert client.post(f"{url}/decision", headers=owner, json=approval).status_code == 409
+    approved = client.post(f"{url}/decision", headers=owner, json={**approval, "submission_revision": 2})
+    assert approved.status_code == 200, approved.text
+    assert client.get(f"{API}/access/me", headers=nominee).status_code == 401
+    changed = client.patch(f"{url}/role", headers=owner, json={
+        "role_code": "VENDOR_FULFILLMENT_STAFF", "reason": "Moved to warehouse operations.",
+    })
+    assert changed.status_code == 200, changed.text
+    nominee = _login(client, nominee_email, vendor=True)
+    assert client.get(f"{API}/access/me", headers=nominee).json()["roles"] == ["VENDOR_FULFILLMENT_STAFF"]
+    removed = client.post(f"{url}/revoke", headers=owner, json={"reason": "Staff appointment ended."})
+    assert removed.status_code == 204, removed.text
+    nominee = _login(client, nominee_email, vendor=True)
+    assert client.get(f"{API}/access/me", headers=nominee).json()["roles"] == []
+    _approve_vendor_staff_without_proof(client, f"{API}/vendor/staff", owner, nominee, invite)
+
+
+def _approve_vendor_staff_without_proof(
+    client: TestClient, root: str, owner: dict[str, str], nominee: dict[str, str], invite: dict[str, str],
+) -> None:
+    """Approve an invitation without requiring proof, including after a prior revocation."""
+    created = client.post(f"{root}/invitations", headers=owner, json=invite)
+    assert created.status_code == 201, created.text
+    row = created.json()
+    invitation_id = row["invitation_id"]
+    accepted = client.post(
+        f"{root}/invitations/{invitation_id}/accept", headers=nominee, json={"token": row["token"]},
+    )
+    assert accepted.status_code == 204, accepted.text
+    url = f"{root}/applications/{invitation_id}"
+    assert client.post(f"{url}/submit", headers=nominee).status_code == 200
+    approved = client.post(
+        f"{url}/decision", headers=owner, json={"decision": "APPROVED", "submission_revision": 1},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["has_evidence"] is False
 
 
 def _exercise_seller_rejection_and_resubmission(
