@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, ValidationInfo, field_validator
 
 from app.modules.customers.types import (
     AddressType,
@@ -14,6 +14,7 @@ from app.modules.customers.types import (
     DataExportStatus,
     DefaultKind,
 )
+from app.modules.identity.schemas import NewPassword
 from app.modules.identity.types import AccountStatus
 
 
@@ -48,14 +49,73 @@ class ProfileResponse(BaseModel):
     first_name: str | None
     last_name: str | None
     full_name: str | None
+    email: str | None = None
+    phone_e164: str | None = None
     email_masked: str | None
     phone_masked: str | None
     email_verified: bool
     phone_verified: bool
+    avatar_url: str | None = None
     created_at: datetime
     last_login_at: datetime | None
     preferences: PreferenceResponse | None
     current_session: CurrentSessionResponse
+
+
+class UpdateProfileRequest(BaseModel):
+    """Update the authenticated customer's profile fields (not roles)."""
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"example": {
+        "first_name": "Aayush",
+        "last_name": "Sharma",
+        "email": "buyer@example.com",
+        "phone_e164": "+9779800000000",
+    }})
+    first_name: str = Field(min_length=1, max_length=100)
+    last_name: str = Field(min_length=1, max_length=100)
+    email: EmailStr | None = None
+    phone_e164: str | None = Field(default=None, max_length=24)
+
+    @field_validator("first_name", "last_name")
+    @classmethod
+    def strip_names(cls, value: str) -> str:
+        """Reject blank names after trimming."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Name is required.")
+        if any(ord(char) < 32 or ord(char) == 127 for char in cleaned):
+            raise ValueError("Name contains invalid characters.")
+        return cleaned
+
+    @field_validator("phone_e164")
+    @classmethod
+    def normalize_optional_phone(cls, value: str | None) -> str | None:
+        """Allow blank phone to clear, otherwise require E.164."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        return cleaned
+
+
+class ChangePasswordRequest(BaseModel):
+    """Change the authenticated customer's password with the current password."""
+
+    model_config = ConfigDict(extra="forbid")
+    current_password: str = Field(min_length=1, max_length=128, repr=False)
+    new_password: NewPassword
+    new_password_confirmation: str | None = Field(
+        default=None, max_length=128, repr=False,
+    )
+
+    @field_validator("new_password_confirmation")
+    @classmethod
+    def confirm_matches(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """Reject a confirmation that differs from the new password."""
+        if value is not None and "new_password" in info.data and value != info.data["new_password"]:
+            raise ValueError("Passwords do not match.")
+        return value
 
 
 class UpdateMeRequest(BaseModel):

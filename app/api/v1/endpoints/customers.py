@@ -30,11 +30,17 @@ from app.modules.customers.exports import (
     CustomerExportNotFoundError,
 )
 from app.modules.customers.privacy import CustomerPrivacyError
-from app.modules.customers.profile import ProfileUnavailableError
+from app.modules.customers.profile import (
+    ProfileConflictError,
+    ProfilePasswordError,
+    ProfileUnavailableError,
+    ProfileValidationError,
+)
 from app.modules.customers.schemas import (
     AddressResponse,
     AddressCreateRequest,
     AddressUpdateRequest,
+    ChangePasswordRequest,
     ConfirmIdentifierChangeRequest,
     ClosureConfirmRequest,
     ClosurePreviewResponse,
@@ -57,9 +63,11 @@ from app.modules.customers.schemas import (
     RetentionNoticeResponse,
     SetDefaultAddressRequest,
     UpdateMeRequest,
+    UpdateProfileRequest,
     decode_consent_cursor,
     encode_consent_cursor,
 )
+from app.modules.identity.schemas import MessageResponse
 from app.modules.identity.grants import AuthGrantError
 from app.modules.identity.privacy import AccountClosureError
 from app.modules.identity.mail import clear_development_code, take_development_code
@@ -313,6 +321,84 @@ def get_me(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Profile is unavailable.",
         ) from exc
+
+
+@router.put("/profile", response_model=ProfileResponse)
+def update_profile(
+    payload: UpdateProfileRequest,
+    response: Response,
+    context: Annotated[AuthContext, Depends(require_authenticated)],
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[CustomerApplication, Depends(get_customer_application)],
+) -> ProfileResponse:
+    """Update the authenticated customer's profile fields (not roles)."""
+    try:
+        view = application.profile.update_profile(
+            context,
+            first_name=payload.first_name,
+            last_name=payload.last_name,
+            email=str(payload.email) if payload.email else None,
+            phone_e164="" if payload.phone_e164 is None else payload.phone_e164,
+        )
+        db.commit()
+        _apply_correlation(response, context)
+        return _profile_response(view)
+    except ProfileUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Profile is unavailable.",
+        ) from exc
+    except ProfileValidationError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc) or "Profile update is invalid.",
+        ) from exc
+    except ProfileConflictError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc) or "That email or phone is already in use.",
+        ) from exc
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.put("/password", response_model=MessageResponse)
+def change_password(
+    payload: ChangePasswordRequest,
+    response: Response,
+    context: Annotated[AuthContext, Depends(require_authenticated)],
+    db: Annotated[Session, Depends(get_db)],
+    application: Annotated[CustomerApplication, Depends(get_customer_application)],
+) -> MessageResponse:
+    """Change the authenticated customer's password using the current password."""
+    try:
+        application.profile.change_password(
+            context,
+            current_password=payload.current_password,
+            new_password=payload.new_password,
+        )
+        db.commit()
+        _apply_correlation(response, context)
+        return MessageResponse(message="Password updated.")
+    except ProfileUnavailableError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Profile is unavailable.",
+        ) from exc
+    except ProfilePasswordError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc) or "Current password is incorrect.",
+        ) from exc
+    except Exception:
+        db.rollback()
+        raise
 
 
 @router.patch(
@@ -647,10 +733,13 @@ def _profile_response(view: ProfileView) -> ProfileResponse:
         first_name=view.first_name,
         last_name=view.last_name,
         full_name=view.full_name,
+        email=view.email,
+        phone_e164=view.phone_e164,
         email_masked=view.email_masked,
         phone_masked=view.phone_masked,
         email_verified=view.email_verified,
         phone_verified=view.phone_verified,
+        avatar_url=view.avatar_url,
         created_at=view.created_at,
         last_login_at=view.last_login_at,
         preferences=preferences,

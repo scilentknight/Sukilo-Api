@@ -15,7 +15,7 @@ from app.modules.identity.types import (
 
 
 class ProfileAccountPort(Protocol):
-    """Read the authenticated canonical account."""
+    """Read and update the authenticated canonical account."""
 
     def get_by_id(
         self,
@@ -24,6 +24,26 @@ class ProfileAccountPort(Protocol):
         for_update: bool = False,
     ) -> UserAccount | None:
         """Return an account by stable ID."""
+        ...
+
+    def get_by_email(
+        self,
+        email: str,
+        *,
+        for_update: bool = False,
+        portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
+        """Return an account by normalized email."""
+        ...
+
+    def get_by_phone(
+        self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
+    ) -> UserAccount | None:
+        """Return an account by normalized phone."""
+        ...
+
+    def flush(self) -> None:
+        """Flush staged account changes without committing."""
         ...
 
 
@@ -43,24 +63,20 @@ class ProfileSessionPort(Protocol):
         ...
 
 
+class ProfilePasswordPort(Protocol):
+    """Hash and verify account passwords."""
+
+    def hash_password(self, password: str) -> str:
+        """Return a stored password hash."""
+        ...
+
+    def verify_password(self, password: str, encoded_hash: str):
+        """Verify a password against a stored hash."""
+        ...
+
+
 class IdentifierAccountPort(ProfileAccountPort, Protocol):
     """Lock accounts and check identifier uniqueness."""
-
-    def get_by_email(
-        self,
-        email: str,
-        *,
-        for_update: bool = False,
-        portal: AuthPortal = AuthPortal.CUSTOMER,
-    ) -> UserAccount | None:
-        """Return an account by normalized email."""
-        ...
-
-    def get_by_phone(
-        self, phone_e164: str, *, portal: AuthPortal = AuthPortal.CUSTOMER,
-    ) -> UserAccount | None:
-        """Return an account by normalized phone."""
-        ...
 
     def flush(self) -> None:
         """Flush staged account changes without committing."""

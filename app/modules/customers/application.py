@@ -101,6 +101,7 @@ class CustomerApplicationBuilder:
             accounts=identity.accounts,
             preferences=preferences,
             sessions=identity.sessions,
+            passwords=identity.passwords,
         )
         identifier_changes = IdentifierChangeService(
             accounts=identity.accounts,
