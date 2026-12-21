@@ -268,6 +268,8 @@ class CatalogOfferService:
         locked = self.repository.get_product(product.product_id, for_update=True)
         if locked is None:
             raise CatalogServiceError(404, "Product was not found.")
+        if self.repository.get_product_country(locked.product_id, country_id, for_update=True) is None:
+            raise CatalogServiceError(404, "Product has not been submitted in this country.")
         status = (
             ModerationStatus.APPROVED
             if decision is ReviewDecision.APPROVED
@@ -328,11 +330,14 @@ class CatalogOfferService:
     ) -> OfferView:
         """Publish one offer country when selling and moderation still allow it."""
         offer = self.repository.get_offer(offer_id)
-        if offer is None or not self.scope.is_active_member(actor.user_id, offer.vendor_id):
+        if offer is None:
             raise CatalogServiceError(404, "Offer was not found.")
         country_id = _country_id(self.countries, country_code)
-        if not self.authorizer.allows(actor, OFFER_PUBLISH, country_id, offer.vendor_id):
-            raise CatalogServiceError(403, "Offer publication is not allowed.")
+        if not self.authorizer.allows(actor, OFFER_PUBLISH, country_id, None):
+            if not self.scope.is_active_member(actor.user_id, offer.vendor_id):
+                raise CatalogServiceError(404, "Offer was not found.")
+            if not self.authorizer.allows(actor, OFFER_PUBLISH, country_id, offer.vendor_id):
+                raise CatalogServiceError(403, "Offer publication is not allowed.")
         current = self.repository.get_offer_country(offer_id, country_id)
         if current is None:
             raise CatalogServiceError(404, "Offer was not found.")

@@ -1,6 +1,6 @@
 """Read country reference data and effective policies from PostgreSQL."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import UUID
 
@@ -19,6 +19,17 @@ _ACTIVE_OPERATIONS = frozenset({
 
 
 @dataclass(frozen=True, slots=True)
+class MarketLanguage:
+    """Expose one selectable language and the locale to send to APIs."""
+
+    language_code: str
+    locale_code: str
+    language_name: str
+    native_name: str
+    direction: str
+
+
+@dataclass(frozen=True, slots=True)
 class MarketCountry:
     """Expose active country selector metadata."""
 
@@ -31,6 +42,7 @@ class MarketCountry:
     phone_country_code: str
     status: str
     checkout_enabled: bool
+    languages: tuple[MarketLanguage, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +66,32 @@ class DatabaseCountryReader:
         result = self.db.execute(text(
             f"SELECT {_COUNTRY_COLUMNS} FROM market.country WHERE status = 'ACTIVE' ORDER BY name"
         ))
-        return [MarketCountry(**row) for row in result.mappings()]
+        countries = [MarketCountry(**row) for row in result.mappings()]
+        languages = self._selector_languages()
+        return [
+            replace(country, languages=tuple(languages.get(country.country_id, ())))
+            for country in countries
+        ]
+
+    def _selector_languages(self) -> dict[UUID, list[MarketLanguage]]:
+        rows = self.db.execute(text("""
+            SELECT DISTINCT ON (country.country_id, locale.language_code <> 'en')
+                country.country_id, locale.locale_code, locale.language_code,
+                locale.language_name, locale.native_name, locale.direction
+            FROM market.country AS country
+            JOIN market.country_locale AS enabled USING (country_id)
+            JOIN market.locale AS locale USING (locale_code)
+            WHERE country.status = 'ACTIVE' AND enabled.is_enabled AND locale.status = 'ACTIVE'
+            ORDER BY country.country_id, locale.language_code <> 'en',
+                (locale.locale_code = locale.language_code || '-' || country.code) DESC,
+                enabled.is_default DESC, enabled.sort_order, locale.locale_code
+        """)).mappings()
+        languages: dict[UUID, list[MarketLanguage]] = {}
+        for row in rows:
+            data = dict(row)
+            country_id = data.pop("country_id")
+            languages.setdefault(country_id, []).append(MarketLanguage(**data))
+        return languages
 
     def resolve_country(self, code: str) -> CountryReference:
         """Resolve a registered ISO country code."""

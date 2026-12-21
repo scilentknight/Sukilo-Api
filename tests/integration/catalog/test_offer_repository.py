@@ -100,7 +100,7 @@ def test_two_vendors_publish_one_sku_without_stock_tables(session: Session) -> N
     _member(session, other.vendor_id, other_id)
     _assign(session, owner_id, "VENDOR_OWNER", nepal, vendor.vendor_id)
     _assign(session, other_id, "VENDOR_OWNER", nepal, other.vendor_id)
-    _assign(session, reviewer_id, "COUNTRY_OPERATIONS", nepal, None)
+    _assign(session, reviewer_id, "COUNTRY_CATALOG_MODERATOR", nepal, None)
     category_id, brand_id = _taxonomy(session, nepal)
     service = _service(session)
     product = service.create_product(

@@ -3,7 +3,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.core.auth_context import AuthContext
@@ -14,6 +14,11 @@ from app.modules.access.dependencies import (
     require_authenticated,
 )
 from app.modules.admin import queries
+from app.modules.admin.onboarding_policy import (
+    CountryAdminPolicy,
+    CountryAdminPolicyUnavailable,
+    load_country_admin_policy,
+)
 from app.modules.admin.schemas import (
     AdminCountryResponse,
     AdminOverviewResponse,
@@ -26,6 +31,7 @@ from app.modules.admin.schemas import (
     CustomerListResponse,
     CustomerResponse,
     DocumentSummaryResponse,
+    ListedVendorResponse,
     MetricResponse,
     OfferListResponse,
     OfferResponse,
@@ -53,39 +59,78 @@ from app.modules.catalog.types import (
 )
 from app.modules.customers.profile import mask_email, mask_phone
 from app.modules.identity.types import AccountStatus
+from app.modules.market.repository import DatabaseCountryReader
 from app.modules.vendor.types import OnboardingStatus, VendorStatus
-from app.ports.country import CountryReader
+from app.ports.country import CountryReader, bind_country_reader
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
-
-ADMIN_ROLE_CODES = frozenset(
-    {
-        "SUPER_ADMIN",
-        "COUNTRY_ADMIN",
-        "COUNTRY_FINANCE",
-        "COUNTRY_OPERATIONS",
-        "MODERATOR_SUPPORT",
-    }
-)
-
 
 def require_admin(
     context: Annotated[AuthContext, Depends(require_authenticated)],
     application: Annotated[AccessApplication, Depends(get_access_application)],
 ) -> AuthContext:
-    """Allow any marketplace administrator role and no one else."""
-    roles = set(application.assignments.list_own_role_codes(context))
-    if not roles.intersection(ADMIN_ROLE_CODES):
-        raise HTTPException(status_code=403, detail="Access is denied.")
+    """Keep global dashboard data restricted to Super Admins."""
+    if "SUPER_ADMIN" not in application.assignments.list_own_role_codes(context):
+        raise HTTPException(status_code=403, detail="Super Admin access is required.")
     return context
 
 
-def get_countries(request: Request) -> CountryReader:
-    """Return the process country reader used to resolve market codes."""
+@router.get(
+    "/country-admin-onboarding/requirements/{country_code}",
+    responses={
+        403: {"description": "Super Admin access is required."},
+        404: {"description": "The market has no effective Country Admin onboarding policy."},
+    },
+)
+def country_admin_requirements(
+    country_code: Annotated[str, Path(pattern=r"^[A-Za-z]{2}$")],
+    db: Annotated[Session, Depends(get_db)],
+    context: Annotated[AuthContext, Depends(require_admin)],
+) -> CountryAdminPolicy:
+    """Read the approved evidence requirements for one market."""
+    del context
+    try:
+        return load_country_admin_policy(DatabaseCountryReader(db), country_code)
+    except CountryAdminPolicyUnavailable:
+        raise HTTPException(
+            status_code=404, detail="Country Admin onboarding policy is unavailable for this market.",
+        ) from None
+
+
+@router.get(
+    "/countries/{country_code}/overview",
+    responses={
+        403: {"description": "There is no active admin assignment for the selected country."},
+        404: {"description": "The selected market is unavailable."},
+    },
+)
+def read_country_overview(
+    country_code: Annotated[str, Path(pattern=r"^[A-Za-z]{2}$")],
+    db: Annotated[Session, Depends(get_db)],
+    context: Annotated[AuthContext, Depends(require_authenticated)],
+    application: Annotated[AccessApplication, Depends(get_access_application)],
+) -> AdminCountryResponse:
+    """Return dashboard counters for the exact country the caller can administer."""
+    try:
+        country = DatabaseCountryReader(db).resolve_country(country_code)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Market is unavailable.") from None
+    if not application.assignments.can_read_country_dashboard(context, country.country_id):
+        raise HTTPException(status_code=403, detail="Access is denied for this country.")
+    usage = queries.get_country_usage(db, country.country_id)
+    return AdminCountryResponse(
+        country_id=usage.country_id, code=country.code, applications=usage.applications,
+        pending_applications=usage.pending_applications,
+        enabled_categories=usage.enabled_categories, published_offers=usage.published_offers,
+    )
+
+
+def get_countries(request: Request, db: Annotated[Session, Depends(get_db)]) -> CountryReader:
+    """Bind the configured country reader to the current database session."""
     builder = getattr(request.app.state, "access_application_factory", None)
     if builder is None:
         raise HTTPException(status_code=503, detail="Admin services are unavailable.")
-    return builder.countries
+    return bind_country_reader(builder.countries, db)
 
 
 @router.get("/overview", response_model=AdminOverviewResponse)
@@ -175,20 +220,39 @@ def list_customers(
     )
 
 
-@router.get("/vendors", response_model=VendorListResponse)
+def require_admin_market(
+    context: Annotated[AuthContext, Depends(require_authenticated)],
+    countries: Annotated[CountryReader, Depends(get_countries)],
+    application: Annotated[AccessApplication, Depends(get_access_application)],
+    country_code: Annotated[str | None, Query(
+        pattern=r"^[A-Za-z]{2}$", description="Required for Country Admins; optional for Super Admins.",
+    )] = None,
+) -> UUID | None:
+    """Authorize global or country-scoped access to marketplace records."""
+    country_id = _country_id(countries, country_code)
+    if "SUPER_ADMIN" in application.assignments.list_own_role_codes(context):
+        return country_id
+    if country_id is None or not application.assignments.can_sign_in_as_admin(context.user_id, country_id):
+        raise HTTPException(403, "Select a country where you hold an active Country Admin assignment.")
+    return country_id
+
+
+AdminMarket = Annotated[UUID | None, Depends(require_admin_market)]
+_MARKET_ACCESS = {403: {"description": "Country Admins must select a country they administer."}}
+
+
+@router.get("/vendors", response_model=VendorListResponse, responses=_MARKET_ACCESS)
 def list_vendors(
-    context: Annotated[AuthContext, Depends(require_admin)],
+    country_id: AdminMarket,
     countries: Annotated[CountryReader, Depends(get_countries)],
     db: Annotated[Session, Depends(get_db)],
+    response: Response,
     q: Annotated[str | None, Query(max_length=160)] = None,
     vendor_status: Annotated[VendorStatus | None, Query()] = None,
-    country_code: Annotated[str | None, Query(min_length=2, max_length=2)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> VendorListResponse:
-    """Return one filtered vendor page."""
-    del context
-    country_id = _country_id(countries, country_code)
+    """Return one filtered vendor page with the owner's contact email."""
     page = queries.list_vendors(
         db,
         q=q,
@@ -197,24 +261,27 @@ def list_vendors(
         limit=limit,
         offset=offset,
     )
+    response.headers["Cache-Control"] = "no-store"
     return VendorListResponse(
-        items=[_vendor_response(row, countries) for row in page.items],
+        items=[
+            ListedVendorResponse(**_vendor_response(row, countries).model_dump(), owner_email=row.owner_email)
+            for row in page.items
+        ],
         total=page.total,
         limit=limit,
         offset=offset,
     )
 
 
-@router.get("/vendors/{vendor_id}", response_model=VendorDetailResponse)
+@router.get("/vendors/{vendor_id}", response_model=VendorDetailResponse, responses=_MARKET_ACCESS)
 def read_vendor(
     vendor_id: UUID,
-    context: Annotated[AuthContext, Depends(require_admin)],
+    country_id: AdminMarket,
     countries: Annotated[CountryReader, Depends(get_countries)],
     db: Annotated[Session, Depends(get_db)],
 ) -> VendorDetailResponse:
     """Return one seller with its operational records."""
-    del context
-    detail = queries.get_vendor_detail(db, vendor_id)
+    detail = queries.get_vendor_detail(db, vendor_id, country_id=country_id)
     if detail is None:
         raise HTTPException(status_code=404, detail="Vendor was not found.")
     base = _vendor_response(detail.vendor, countries)
@@ -260,22 +327,20 @@ def read_vendor(
     )
 
 
-@router.get("/vendor-applications", response_model=ApplicationListResponse)
+@router.get("/vendor-applications", response_model=ApplicationListResponse, responses=_MARKET_ACCESS)
 def list_vendor_applications(
-    context: Annotated[AuthContext, Depends(require_admin)],
+    country_id: AdminMarket,
     countries: Annotated[CountryReader, Depends(get_countries)],
     db: Annotated[Session, Depends(get_db)],
     q: Annotated[str | None, Query(max_length=160)] = None,
-    country_code: Annotated[str | None, Query(min_length=2, max_length=2)] = None,
     onboarding_status: Annotated[OnboardingStatus | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> ApplicationListResponse:
     """Return every seller application for the review workspace."""
-    del context
     page = queries.list_applications(
         db,
-        country_id=_country_id(countries, country_code),
+        country_id=country_id,
         status=onboarding_status,
         q=q,
         limit=limit,
@@ -289,15 +354,14 @@ def list_vendor_applications(
     )
 
 
-@router.get("/catalog/categories", response_model=list[CategoryResponse])
+@router.get("/catalog/categories", response_model=list[CategoryResponse], responses=_MARKET_ACCESS)
 def list_catalog_categories(
-    context: Annotated[AuthContext, Depends(require_admin)],
+    country_id: AdminMarket,
     countries: Annotated[CountryReader, Depends(get_countries)],
     db: Annotated[Session, Depends(get_db)],
     locale_code: Annotated[str, Query(min_length=2, max_length=16)] = "en",
 ) -> list[CategoryResponse]:
     """Return every canonical category, including disabled ones."""
-    del context
     return [
         CategoryResponse(
             category_id=row.category_id,
@@ -314,18 +378,17 @@ def list_catalog_categories(
                 if code is not None
             ],
         )
-        for row in queries.list_categories(db, locale_code)
+        for row in queries.list_categories(db, locale_code, country_id=country_id)
     ]
 
 
-@router.get("/catalog/brands", response_model=list[BrandResponse])
+@router.get("/catalog/brands", response_model=list[BrandResponse], responses=_MARKET_ACCESS)
 def list_catalog_brands(
-    context: Annotated[AuthContext, Depends(require_admin)],
+    country_id: AdminMarket,
     countries: Annotated[CountryReader, Depends(get_countries)],
     db: Annotated[Session, Depends(get_db)],
 ) -> list[BrandResponse]:
     """Return every canonical brand, including disabled ones."""
-    del context
     return [
         BrandResponse(
             brand_id=row.brand_id,
@@ -340,29 +403,27 @@ def list_catalog_brands(
                 if code is not None
             ],
         )
-        for row in queries.list_brands(db)
+        for row in queries.list_brands(db, country_id=country_id)
     ]
 
 
-@router.get("/catalog/products", response_model=CatalogProductListResponse)
+@router.get("/catalog/products", response_model=CatalogProductListResponse, responses=_MARKET_ACCESS)
 def list_catalog_products(
-    context: Annotated[AuthContext, Depends(require_admin)],
+    country_id: AdminMarket,
     countries: Annotated[CountryReader, Depends(get_countries)],
     db: Annotated[Session, Depends(get_db)],
     q: Annotated[str | None, Query(max_length=160)] = None,
     product_status: Annotated[ProductStatus | None, Query()] = None,
-    country_code: Annotated[str | None, Query(min_length=2, max_length=2)] = None,
     locale_code: Annotated[str, Query(min_length=2, max_length=16)] = "en",
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> CatalogProductListResponse:
     """Return one filtered shared catalog product page."""
-    del context
     page = queries.list_catalog_products(
         db,
         q=q,
         status=product_status,
-        country_id=_country_id(countries, country_code),
+        country_id=country_id,
         locale_code=locale_code,
         limit=limit,
         offset=offset,
@@ -375,24 +436,22 @@ def list_catalog_products(
     )
 
 
-@router.get("/catalog/offers", response_model=OfferListResponse)
+@router.get("/catalog/offers", response_model=OfferListResponse, responses=_MARKET_ACCESS)
 def list_catalog_offers(
-    context: Annotated[AuthContext, Depends(require_admin)],
+    country_id: AdminMarket,
     countries: Annotated[CountryReader, Depends(get_countries)],
     db: Annotated[Session, Depends(get_db)],
     q: Annotated[str | None, Query(max_length=160)] = None,
-    country_code: Annotated[str | None, Query(min_length=2, max_length=2)] = None,
     publication_status: Annotated[PublicationStatus | None, Query()] = None,
     locale_code: Annotated[str, Query(min_length=2, max_length=16)] = "en",
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> OfferListResponse:
     """Return one filtered seller offer page."""
-    del context
     page = queries.list_offers(
         db,
         q=q,
-        country_id=_country_id(countries, country_code),
+        country_id=country_id,
         publication_status=publication_status,
         locale_code=locale_code,
         limit=limit,

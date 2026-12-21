@@ -62,10 +62,10 @@ class SessionVendorScopeReader:
 
     def is_active_member(self, user_id: UUID, vendor_id: UUID) -> bool:
         """Return whether the account is an active member of the vendor."""
-        member = self.db.scalar(
-            select(VendorMember).where(
+        status = self.db.scalar(
+            select(VendorMember.status).where(
                 VendorMember.vendor_id == vendor_id,
                 VendorMember.user_id == user_id,
             )
         )
-        return member is not None and member.status is MemberStatus.ACTIVE
+        return status is MemberStatus.ACTIVE

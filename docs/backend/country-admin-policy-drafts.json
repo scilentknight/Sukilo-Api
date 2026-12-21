@@ -1,0 +1,44 @@
+{
+  "NP": {
+    "one_of": [
+      {
+        "code": "IDENTITY",
+        "label": "Provide one Nepali identity document",
+        "options": [
+          {"code": "NP_CITIZENSHIP_CERTIFICATE", "label": "Nepali Citizenship Certificate"},
+          {"code": "NP_NATIONAL_ID", "label": "Nepal National Identity Card (NID)"},
+          {"code": "NP_PASSPORT", "label": "Valid Nepali passport"}
+        ]
+      }
+    ]
+  },
+  "AE": {
+    "documents": [
+      {"code": "AE_EMIRATES_ID", "label": "Valid Emirates ID"}
+    ]
+  },
+  "VN": {
+    "one_of": [
+      {
+        "code": "IDENTITY",
+        "label": "Provide one Vietnamese identity document",
+        "options": [
+          {"code": "VN_IDENTITY_CARD", "label": "Valid Vietnamese identity card (Thẻ căn cước or unexpired CCCD)"},
+          {"code": "VN_PASSPORT", "label": "Valid Vietnamese passport"}
+        ]
+      }
+    ]
+  },
+  "KH": {
+    "one_of": [
+      {
+        "code": "IDENTITY",
+        "label": "Provide one Cambodian identity document",
+        "options": [
+          {"code": "KH_NATIONAL_ID", "label": "Valid Khmer National Identity Card"},
+          {"code": "KH_PASSPORT", "label": "Valid Cambodian passport"}
+        ]
+      }
+    ]
+  }
+}

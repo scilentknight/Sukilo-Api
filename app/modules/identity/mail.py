@@ -7,7 +7,11 @@ from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
 
-from app.modules.identity.notifications import OtpNotification, SecurityNotification
+from app.modules.identity.notifications import (
+    OtpNotification,
+    SecurityNotification,
+    StaffInvitationNotification,
+)
 from app.modules.identity.types import OtpChannel, OtpPurpose
 
 logger = logging.getLogger(__name__)
@@ -65,6 +69,27 @@ def _security_message(notification: SecurityNotification, sender: str) -> EmailM
     return message
 
 
+def _staff_invitation(notification: StaffInvitationNotification, sender: str) -> EmailMessage:
+    message = EmailMessage()
+    message["Subject"] = (
+        "Join a Sukilo vendor team" if notification.vendor_staff else "Set up your Sukilo Country Admin account"
+    )
+    message["From"] = sender
+    message["To"] = notification.destination
+    if notification.vendor_staff:
+        message.set_content(
+            f"Accept your vendor staff invitation: {notification.setup_url}\n\n"
+            "Sign in with the seller account for this email. This one-time link expires after seven days. "
+            "Staff access begins after the vendor owner approves your application."
+        )
+    else:
+        message.set_content(
+            f"Set your password: {notification.setup_url}\n\n"
+            "This one-time link expires after 24 hours. Admin access requires document approval."
+        )
+    return message
+
+
 class SmtpNotificationSender:
     """Send OTP and security messages through an SMTP server."""
 
@@ -107,6 +132,10 @@ class SmtpNotificationSender:
         """Email one security notice."""
         self._send(_security_message(notification, self.sender), notification.event_code)
 
+    def send_staff_invitation(self, notification: StaffInvitationNotification) -> None:
+        """Email the setup link without logging its contents."""
+        self._send(_staff_invitation(notification, self.sender), "staff-invitation")
+
     def _send(self, message: EmailMessage, event: str) -> None:
         try:
             with self.client_factory(self.host, self.port, timeout=15) as client:
@@ -146,6 +175,10 @@ class DevelopmentOutboxSender:
             _security_message(notification, "sukilo-dev@localhost"),
             notification.event_code,
         )
+
+    def send_staff_invitation(self, notification: StaffInvitationNotification) -> None:
+        """Save the private setup email in the development outbox."""
+        self._write(_staff_invitation(notification, "sukilo-dev@localhost"), "staff-invitation")
 
     def _write(self, message: EmailMessage, event: str) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)

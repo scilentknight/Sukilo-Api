@@ -16,6 +16,16 @@ Open [http://127.0.0.1:8000/health](http://127.0.0.1:8000/health). Interactive d
 
 Copy `.env.example` to `.env` only when that file does not exist yet. Keep secrets in `.env`. The app reads `DATABASE_URL` from there, including a URL of the form `postgresql+psycopg://USER:PASSWORD@localhost:5432/DATABASE`.
 
+## Create the first Super Admin
+
+After running `uv run alembic upgrade head`, run:
+
+```powershell
+uv run python -m app.commands.create_super_admin --verified-email admin@example.com --first-name Aayush --last-name Shah --approval-reference OPS-123
+```
+
+Replace the example email with one whose ownership you verified and use your approval reference. The command prompts privately for the password and assigns the global `SUPER_ADMIN` role without a country code. Sign in at `POST /api/v1/admin/super-admin/login`. See the [bootstrap guide](docs/backend/country-admin-onboarding.md#create-the-first-super-admin) for database connection requirements.
+
 ## What must be running
 
 - PostgreSQL 18, reachable at the host in `DATABASE_URL`. `alembic upgrade head` creates the product tables and the `iam` schema. The Phase 5 migration also creates the `sukilo_migrator`, `sukilo_runtime`, `sukilo_iam_jobs`, and `sukilo_readonly_ops` roles, so the migration user needs permission to create roles.
@@ -37,11 +47,13 @@ Development authentication starts without a real SMTP server or a secret manager
 
 Set `SMTP_HOST` and `SMTP_FROM` to deliver OTP and security mail. In development, leaving those empty writes each message to `data/outbox` as an `.eml` file. The code is only inside that file. Logs record that a message was saved and never include the code or the address. SMS is not sent. `GET /api/v1/access/me` returns the signed-in account's active role codes; customers receive an empty list.
 
+For the separate Super Admin login and Country Admin invitation, verification, and approval APIs, see the [Country Admin onboarding guide](docs/backend/country-admin-onboarding.md).
+
 ## Current gaps
 
 - SMS is not delivered. Email is sent only when `SMTP_HOST` and `SMTP_FROM` are set; otherwise development saves the message under `data/outbox`.
 - Data exports stay `PENDING`: nothing processes them yet. `POST /me/data-exports/{id}/download` returns an opaque reference, and there is no endpoint that serves the file.
-- There is no durable audit writer and no CLI for `bootstrap_super_admin`, so the first administrator can only be created from code.
+- The Super Admin bootstrap records a durable audit event. General runtime audit persistence is not implemented.
 - `POST /api/v1/vectors/index`, `/vectors/search`, `/vectors/smoke` and `POST /api/v1/products` have no authentication.
 
 ## Customer preferences contract

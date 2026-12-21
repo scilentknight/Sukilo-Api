@@ -68,9 +68,16 @@ def test_initial_roles_have_expected_scopes() -> None:
         "COUNTRY_ADMIN": ScopeType.COUNTRY,
         "COUNTRY_FINANCE": ScopeType.COUNTRY,
         "COUNTRY_OPERATIONS": ScopeType.COUNTRY,
+        "COUNTRY_CATALOG_MODERATOR": ScopeType.COUNTRY,
+        "COUNTRY_MARKETING": ScopeType.COUNTRY,
         "MODERATOR_SUPPORT": ScopeType.COUNTRY,
         "VENDOR_OWNER": ScopeType.VENDOR,
         "VENDOR_STAFF": ScopeType.VENDOR,
+        "VENDOR_CATALOG_STAFF": ScopeType.VENDOR,
+        "VENDOR_FULFILLMENT_STAFF": ScopeType.VENDOR,
+        "VENDOR_FINANCE_STAFF": ScopeType.VENDOR,
+        "VENDOR_MARKETING_STAFF": ScopeType.VENDOR,
+        "VENDOR_SUPPORT_STAFF": ScopeType.VENDOR,
     }
     assert len({entry.role_id for entry in ROLES}) == len(ROLES)
 
@@ -92,14 +99,9 @@ def test_country_admin_mappings_are_explicit_and_bounded() -> None:
         "iam.session.revoke",
     }
     assert role_permission_codes("COUNTRY_ADMIN") == implemented
-    assert role_permission_codes("COUNTRY_FINANCE") == set()
     assert role_permission_codes("COUNTRY_OPERATIONS") == {
         "vendor.application.review",
         "vendor.application.approve",
-        "vendor.payout.verify",
-        "catalog.category.enable",
-        "catalog.brand.review",
-        "catalog.product.moderate",
     }
     assert role_permission_codes("MODERATOR_SUPPORT") == set()
     assert role_permission_codes("VENDOR_OWNER") == {
@@ -116,3 +118,13 @@ def test_country_admin_mappings_are_explicit_and_bounded() -> None:
     assert "vendor.application.approve" not in role_permission_codes("COUNTRY_ADMIN")
     assert "catalog.category.write" not in role_permission_codes("COUNTRY_OPERATIONS")
     assert "catalog.category.write" not in role_permission_codes("VENDOR_OWNER")
+
+
+def test_specialized_staff_roles_do_not_inherit_owner_or_admin_permissions() -> None:
+    """Keep delegated staff responsibilities isolated by domain and scope."""
+    assert role_permission_codes("COUNTRY_FINANCE") == {"vendor.payout.verify"}
+    assert role_permission_codes("COUNTRY_CATALOG_MODERATOR") == {
+        "catalog.category.enable", "catalog.brand.review", "catalog.product.moderate",
+    }
+    assert role_permission_codes("VENDOR_CATALOG_STAFF") == {"catalog.product.write", "catalog.taxonomy.request"}
+    assert role_permission_codes("VENDOR_FULFILLMENT_STAFF") == {"vendor.warehouse.write"}

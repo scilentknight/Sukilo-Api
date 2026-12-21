@@ -6,6 +6,10 @@ from uuid import UUID, uuid5
 from app.modules.access.types import ScopeType
 
 CATALOG_NAMESPACE = UUID("4927ba3e-f9b6-4c0a-a8cc-c8d01307392b")
+COUNTRY_STAFF_ROLES = (
+    "COUNTRY_OPERATIONS", "COUNTRY_CATALOG_MODERATOR", "COUNTRY_FINANCE",
+    "COUNTRY_MARKETING", "MODERATOR_SUPPORT",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,9 +94,16 @@ ROLES = (
     _role("COUNTRY_ADMIN", "Country Administrator", ScopeType.COUNTRY),
     _role("COUNTRY_FINANCE", "Country Finance", ScopeType.COUNTRY),
     _role("COUNTRY_OPERATIONS", "Country Operations", ScopeType.COUNTRY),
+    _role("COUNTRY_CATALOG_MODERATOR", "Country Catalog Moderator", ScopeType.COUNTRY),
+    _role("COUNTRY_MARKETING", "Country Marketing", ScopeType.COUNTRY),
     _role("MODERATOR_SUPPORT", "Moderator Support", ScopeType.COUNTRY),
     _role("VENDOR_OWNER", "Vendor Owner", ScopeType.VENDOR),
     _role("VENDOR_STAFF", "Vendor Staff", ScopeType.VENDOR),
+    _role("VENDOR_CATALOG_STAFF", "Vendor Catalog Staff", ScopeType.VENDOR),
+    _role("VENDOR_FULFILLMENT_STAFF", "Vendor Fulfillment Staff", ScopeType.VENDOR),
+    _role("VENDOR_FINANCE_STAFF", "Vendor Finance Staff", ScopeType.VENDOR),
+    _role("VENDOR_MARKETING_STAFF", "Vendor Marketing Staff", ScopeType.VENDOR),
+    _role("VENDOR_SUPPORT_STAFF", "Vendor Support Staff", ScopeType.VENDOR),
 )
 
 _IAM_ADMIN_PERMISSIONS = frozenset(
@@ -110,17 +121,21 @@ _IAM_ADMIN_PERMISSIONS = frozenset(
 ROLE_PERMISSIONS = {
     "SUPER_ADMIN": frozenset(entry.code for entry in PERMISSIONS),
     "COUNTRY_ADMIN": _IAM_ADMIN_PERMISSIONS,
-    "COUNTRY_FINANCE": frozenset(),
+    "COUNTRY_FINANCE": frozenset({"vendor.payout.verify"}),
     "COUNTRY_OPERATIONS": frozenset(
         {
             "vendor.application.review",
             "vendor.application.approve",
-            "vendor.payout.verify",
+        }
+    ),
+    "COUNTRY_CATALOG_MODERATOR": frozenset(
+        {
             "catalog.category.enable",
             "catalog.brand.review",
             "catalog.product.moderate",
         }
     ),
+    "COUNTRY_MARKETING": frozenset(),
     "MODERATOR_SUPPORT": frozenset(),
     "VENDOR_OWNER": frozenset(
         {
@@ -134,6 +149,11 @@ ROLE_PERMISSIONS = {
         }
     ),
     "VENDOR_STAFF": frozenset(),
+    "VENDOR_CATALOG_STAFF": frozenset({"catalog.product.write", "catalog.taxonomy.request"}),
+    "VENDOR_FULFILLMENT_STAFF": frozenset({"vendor.warehouse.write"}),
+    "VENDOR_FINANCE_STAFF": frozenset(),
+    "VENDOR_MARKETING_STAFF": frozenset(),
+    "VENDOR_SUPPORT_STAFF": frozenset(),
 }
 
 
