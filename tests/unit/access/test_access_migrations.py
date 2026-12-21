@@ -55,6 +55,7 @@ def test_seed_migration_matches_runtime_catalog_exactly() -> None:
     store = _load_migration("20261028_0030_seed_store_permissions.py")
     taxonomy = _load_migration("20261028_0035_seed_catalog_permissions.py")
     offers = _load_migration("20261028_0041_seed_offer_permissions.py")
+    staff = _load_migration("20261211_0052_specialized_staff_roles.py")
     added_permissions = (
         set(added.NEW_PERMISSION_CODES)
         | set(store.NEW_PERMISSION_CODES)
@@ -77,10 +78,15 @@ def test_seed_migration_matches_runtime_catalog_exactly() -> None:
         permission.code: (permission.permission_id, permission.description)
         for permission in PERMISSIONS
     }
-    assert set(base_roles) == set(runtime_roles) - set(added.NEW_ROLE_CODES)
+    staff_roles = {code for code, _, _ in staff._ROLES}
+    assert set(base_roles) == set(runtime_roles) - set(added.NEW_ROLE_CODES) - staff_roles
     assert set(added.NEW_ROLE_CODES) <= set(runtime_roles)
     for code, value in base_roles.items():
         assert runtime_roles[code] == value
+    for code, name, scope in staff._ROLES:
+        assert runtime_roles[code][1:] == (name, scope)
+    for code, permissions in staff._MAPPINGS.items():
+        assert ROLE_PERMISSIONS[code] == frozenset(permissions)
     assert set(base_permissions) == set(runtime_permissions) - added_permissions
     for code, value in base_permissions.items():
         assert runtime_permissions[code] == value
@@ -89,10 +95,6 @@ def test_seed_migration_matches_runtime_catalog_exactly() -> None:
         {
             "vendor.application.review",
             "vendor.application.approve",
-            "vendor.payout.verify",
-            "catalog.category.enable",
-            "catalog.brand.review",
-            "catalog.product.moderate",
         }
     )
     assert "vendor.application.approve" not in base.ROLE_PERMISSIONS["COUNTRY_ADMIN"]

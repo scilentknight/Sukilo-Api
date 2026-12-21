@@ -11,7 +11,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.modules.catalog.models import (
     Brand,
@@ -411,33 +411,27 @@ def list_country_usage(db: Session) -> list[CountryUsageView]:
             .distinct()
         )
     )
-    usages: list[CountryUsageView] = []
-    for country_id in sorted(country_ids):
-        usages.append(
-            CountryUsageView(
-                country_id=country_id,
-                applications=_count(db, VendorCountry, VendorCountry.country_id == country_id),
-                pending_applications=_count(
-                    db,
-                    VendorCountry,
-                    VendorCountry.country_id == country_id,
-                    VendorCountry.onboarding_status.in_(_PENDING_ONBOARDING),
-                ),
-                enabled_categories=_count(
-                    db,
-                    CategoryCountry,
-                    CategoryCountry.country_id == country_id,
-                    CategoryCountry.enabled.is_(True),
-                ),
-                published_offers=_count(
-                    db,
-                    OfferCountry,
-                    OfferCountry.country_id == country_id,
-                    OfferCountry.publication_status == PublicationStatus.PUBLISHED,
-                ),
-            )
-        )
-    return usages
+    return [get_country_usage(db, country_id) for country_id in sorted(country_ids)]
+
+
+def get_country_usage(db: Session, country_id: UUID) -> CountryUsageView:
+    """Return dashboard counters scoped to one country."""
+    return CountryUsageView(
+        country_id=country_id,
+        applications=_count(db, VendorCountry, VendorCountry.country_id == country_id),
+        pending_applications=_count(
+            db, VendorCountry, VendorCountry.country_id == country_id,
+            VendorCountry.onboarding_status.in_(_PENDING_ONBOARDING),
+        ),
+        enabled_categories=_count(
+            db, CategoryCountry, CategoryCountry.country_id == country_id,
+            CategoryCountry.enabled.is_(True),
+        ),
+        published_offers=_count(
+            db, OfferCountry, OfferCountry.country_id == country_id,
+            OfferCountry.publication_status == PublicationStatus.PUBLISHED,
+        ),
+    )
 
 
 def list_customers(
@@ -526,7 +520,7 @@ def list_vendors(
         )
     )
     vendor_ids = [vendor.vendor_id for vendor in vendors]
-    countries = _countries_for(db, vendor_ids)
+    countries = _countries_for(db, vendor_ids, country_id=country_id)
     owners = _owner_emails_for(db, [vendor.created_by_user_id for vendor in vendors])
     return VendorPage(
         items=[
@@ -546,26 +540,29 @@ def list_vendors(
     )
 
 
-def get_vendor_detail(db: Session, vendor_id: UUID) -> VendorDetailView | None:
+def get_vendor_detail(db: Session, vendor_id: UUID, *, country_id: UUID | None = None) -> VendorDetailView | None:
     """Return one seller with its stores, warehouses, and payout accounts."""
     vendor = db.get(Vendor, vendor_id)
     if vendor is None:
         return None
+    countries = _countries_for(db, [vendor_id], country_id=country_id).get(vendor_id, [])
+    if country_id is not None and not countries:
+        return None
     owner = db.get(UserAccount, vendor.created_by_user_id)
-    countries = _countries_for(db, [vendor_id]).get(vendor_id, [])
+    stores_query = select(Store).where(Store.vendor_id == vendor_id)
+    warehouses_query = select(Warehouse).where(Warehouse.vendor_id == vendor_id)
+    if country_id is not None:
+        stores_query = stores_query.where(Store.country_id == country_id)
+        warehouses_query = warehouses_query.where(Warehouse.country_id == country_id)
     stores = list(
         db.scalars(
-            select(Store)
-            .where(Store.vendor_id == vendor_id)
-            .order_by(Store.created_at, Store.store_id)
+            stores_query.order_by(Store.created_at, Store.store_id)
         )
     )
     names = _store_names_for(db, [store.store_id for store in stores])
     warehouses = list(
         db.scalars(
-            select(Warehouse)
-            .where(Warehouse.vendor_id == vendor_id)
-            .order_by(Warehouse.code)
+            warehouses_query.order_by(Warehouse.code)
         )
     )
     country_row_ids = [row.vendor_country_id for row in countries]
@@ -574,6 +571,11 @@ def get_vendor_detail(db: Session, vendor_id: UUID) -> VendorDetailView | None:
         payouts = list(
             db.scalars(
                 select(VendorPayoutAccount)
+                .options(load_only(
+                    VendorPayoutAccount.vendor_payout_account_id, VendorPayoutAccount.account_type,
+                    VendorPayoutAccount.currency_code, VendorPayoutAccount.account_number_masked,
+                    VendorPayoutAccount.is_default, VendorPayoutAccount.verification_status,
+                ))
                 .where(VendorPayoutAccount.vendor_country_id.in_(country_row_ids))
                 .order_by(VendorPayoutAccount.created_at)
             )
@@ -690,7 +692,7 @@ def list_applications(
     )
 
 
-def list_categories(db: Session, locale_code: str) -> list[CategoryRow]:
+def list_categories(db: Session, locale_code: str, *, country_id: UUID | None = None) -> list[CategoryRow]:
     """Return every canonical category with its enabled countries."""
     rows = db.execute(
         select(Category, CategoryTranslation.name)
@@ -708,6 +710,7 @@ def list_categories(db: Session, locale_code: str) -> list[CategoryRow]:
         CategoryCountry,
         "category_id",
         [category.category_id for category, _ in rows],
+        market_id=country_id,
     )
     return [
         CategoryRow(
@@ -722,7 +725,7 @@ def list_categories(db: Session, locale_code: str) -> list[CategoryRow]:
     ]
 
 
-def list_brands(db: Session) -> list[BrandRow]:
+def list_brands(db: Session, *, country_id: UUID | None = None) -> list[BrandRow]:
     """Return every canonical brand with its enabled countries."""
     brands = list(db.scalars(select(Brand).order_by(Brand.name)))
     enabled = _enabled_countries_for(
@@ -730,6 +733,7 @@ def list_brands(db: Session) -> list[BrandRow]:
         BrandCountry,
         "brand_id",
         [brand.brand_id for brand in brands],
+        market_id=country_id,
     )
     return [
         BrandRow(
@@ -812,9 +816,9 @@ def list_catalog_products(
         .limit(limit)
     ).all()
     product_ids = [product.product_id for product, *_ in rows]
-    countries = _product_countries_for(db, product_ids)
+    countries = _product_countries_for(db, product_ids, country_id=country_id)
     sku_counts = _grouped_counts(db, Sku.product_id, Sku.sku_id, product_ids)
-    offer_counts = _offer_counts_for(db, product_ids)
+    offer_counts = _offer_counts_for(db, product_ids, country_id=country_id)
     return CatalogProductPage(
         items=[
             CatalogProductRow(
@@ -973,16 +977,16 @@ def _owner_emails_for(db: Session, user_ids: list[UUID]) -> dict[UUID, str | Non
 def _countries_for(
     db: Session,
     vendor_ids: list[UUID],
+    *, country_id: UUID | None = None,
 ) -> dict[UUID, list[VendorCountryRow]]:
     """Group country applications by vendor."""
     if not vendor_ids:
         return {}
     grouped: dict[UUID, list[VendorCountryRow]] = {}
-    for country in db.scalars(
-        select(VendorCountry)
-        .where(VendorCountry.vendor_id.in_(vendor_ids))
-        .order_by(VendorCountry.created_at, VendorCountry.vendor_country_id)
-    ):
+    query = select(VendorCountry).where(VendorCountry.vendor_id.in_(vendor_ids))
+    if country_id is not None:
+        query = query.where(VendorCountry.country_id == country_id)
+    for country in db.scalars(query.order_by(VendorCountry.created_at, VendorCountry.vendor_country_id)):
         grouped.setdefault(country.vendor_id, []).append(
             VendorCountryRow(
                 vendor_country_id=country.vendor_country_id,
@@ -1038,17 +1042,18 @@ def _enabled_countries_for(
     model,
     id_name: str,
     record_ids: list[UUID],
+    *, market_id: UUID | None = None,
 ) -> dict[UUID, list[UUID]]:
     """Group enabled country identifiers by catalog record."""
     if not record_ids:
         return {}
     grouped: dict[UUID, list[UUID]] = {}
-    for record_id, country_id in db.execute(
-        select(getattr(model, id_name), model.country_id).where(
-            getattr(model, id_name).in_(record_ids),
-            model.enabled.is_(True),
-        )
-    ).all():
+    query = select(getattr(model, id_name), model.country_id).where(
+        getattr(model, id_name).in_(record_ids), model.enabled.is_(True),
+    )
+    if market_id is not None:
+        query = query.where(model.country_id == market_id)
+    for record_id, country_id in db.execute(query):
         grouped.setdefault(record_id, []).append(country_id)
     return grouped
 
@@ -1056,16 +1061,16 @@ def _enabled_countries_for(
 def _product_countries_for(
     db: Session,
     product_ids: list[UUID],
+    *, country_id: UUID | None = None,
 ) -> dict[UUID, list[ProductCountryRow]]:
     """Group moderation states by product."""
     if not product_ids:
         return {}
     grouped: dict[UUID, list[ProductCountryRow]] = {}
-    for row in db.scalars(
-        select(ProductCountry)
-        .where(ProductCountry.product_id.in_(product_ids))
-        .order_by(ProductCountry.country_id)
-    ):
+    query = select(ProductCountry).where(ProductCountry.product_id.in_(product_ids))
+    if country_id is not None:
+        query = query.where(ProductCountry.country_id == country_id)
+    for row in db.scalars(query.order_by(ProductCountry.country_id)):
         grouped.setdefault(row.product_id, []).append(
             ProductCountryRow(
                 country_id=row.country_id,
@@ -1094,16 +1099,20 @@ def _grouped_counts(
     }
 
 
-def _offer_counts_for(db: Session, product_ids: list[UUID]) -> dict[UUID, int]:
+def _offer_counts_for(
+    db: Session, product_ids: list[UUID], *, country_id: UUID | None = None,
+) -> dict[UUID, int]:
     """Count seller offers per product."""
     if not product_ids:
         return {}
-    return {
-        product_id: int(total)
-        for product_id, total in db.execute(
-            select(Sku.product_id, func.count(SellerOffer.offer_id))
-            .join(SellerOffer, SellerOffer.sku_id == Sku.sku_id)
-            .where(Sku.product_id.in_(product_ids))
-            .group_by(Sku.product_id)
-        ).all()
-    }
+    query = (
+        select(Sku.product_id, func.count(SellerOffer.offer_id))
+        .join(SellerOffer, SellerOffer.sku_id == Sku.sku_id)
+        .where(Sku.product_id.in_(product_ids))
+        .group_by(Sku.product_id)
+    )
+    if country_id is not None:
+        query = query.join(OfferCountry, OfferCountry.offer_id == SellerOffer.offer_id).where(
+            OfferCountry.country_id == country_id,
+        )
+    return {product_id: int(total) for product_id, total in db.execute(query)}

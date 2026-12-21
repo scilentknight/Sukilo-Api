@@ -457,8 +457,20 @@ class AuthenticationService:
         ip_hash: str | None,
         user_agent_hash: str | None,
         portal: AuthPortal = AuthPortal.CUSTOMER,
+        permitted: Callable[[UserAccount], bool] | None = None,
     ) -> TokenPair:
         """Authenticate one identifier without revealing account existence."""
+        self.require_login_market(country_code)
+        account = self.verify_credentials(
+            identifier, password, ip_hash, portal, AccountStatus.ACTIVE, permitted,
+        )
+        return self.start_password_session(
+            account, device_id=device_id, device_name=device_name,
+            ip_hash=ip_hash, user_agent_hash=user_agent_hash,
+        )
+
+    def require_login_market(self, country_code: str | None) -> None:
+        """Check that the requested market allows authentication."""
         if self.countries is not None and country_code is not None:
             try:
                 country = self.countries.resolve_country(country_code)
@@ -470,27 +482,14 @@ class AuthenticationService:
                     "IAM_MARKET_UNAVAILABLE",
                     "Authentication is unavailable in the selected market.",
                 )
-        self._check_login_limits(identifier, ip_hash, portal)
-        account = self._find_account(identifier, portal)
-        encoded_hash = (
-            account.password_hash
-            if account is not None and account.password_hash is not None
-            else self.dummy_password_hash
-        )
-        verification = self.passwords.verify_password(password, encoded_hash)
-        if (
-            account is None
-            or account.password_hash is None
-            or not verification.valid
-            or account.status != AccountStatus.ACTIVE
-        ):
-            self._emit_login("iam.login.failed")
-            raise AccountValidationError(
-                "AUTH_INVALID_CREDENTIALS",
-                "Authentication credentials are invalid.",
-            )
-        if verification.needs_rehash:
-            account.password_hash = self.passwords.hash_password(password)
+
+    def start_password_session(
+        self, account: UserAccount, *, device_id: str | None, device_name: str | None,
+        ip_hash: str | None, user_agent_hash: str | None,
+    ) -> TokenPair:
+        """Issue a standard IAM session for an active, verified account."""
+        if account.status != AccountStatus.ACTIVE:
+            raise AccountValidationError("AUTH_INVALID_CREDENTIALS", "Authentication credentials are invalid.")
         now = self.clock()
         account.last_login_at = now
         self.account_repository.flush()
@@ -505,6 +504,37 @@ class AuthenticationService:
             user_agent_hash=user_agent_hash,
         )
 
+    def verify_credentials(
+        self, identifier: str, password: str, ip_hash: str | None, portal: AuthPortal,
+        required_status: AccountStatus | frozenset[AccountStatus],
+        permitted: Callable[[UserAccount], bool] | None = None,
+    ) -> UserAccount:
+        """Verify credentials with normal rate limits before granting any session."""
+        statuses = frozenset({required_status}) if isinstance(required_status, AccountStatus) else required_status
+        self._check_login_limits(identifier, ip_hash, portal)
+        account = self._find_account(identifier, portal)
+        encoded_hash = (
+            account.password_hash
+            if account is not None and account.password_hash is not None
+            else self.dummy_password_hash
+        )
+        verification = self.passwords.verify_password(password, encoded_hash)
+        if (
+            account is None
+            or account.password_hash is None
+            or not verification.valid
+            or account.status not in statuses
+            or (permitted is not None and not permitted(account))
+        ):
+            self._emit_login("iam.login.failed")
+            raise AccountValidationError(
+                "AUTH_INVALID_CREDENTIALS",
+                "Authentication credentials are invalid.",
+            )
+        if verification.needs_rehash:
+            account.password_hash = self.passwords.hash_password(password)
+        return account
+
     def _check_login_limits(
         self,
         identifier: str,
@@ -518,7 +548,7 @@ class AuthenticationService:
             identifier.casefold(),
         )
         policy = RateLimitPolicy(limit=10, window=timedelta(minutes=15))
-        prefix = "vendor:login" if portal == AuthPortal.VENDOR else "login"
+        prefix = "login" if portal == AuthPortal.CUSTOMER else f"{portal.value}:login"
         self.rate_limiter.check(f"{prefix}:identifier:{identifier_hash}", policy)
         if ip_hash is not None:
             self.rate_limiter.check(f"login:ip:{ip_hash}", policy)

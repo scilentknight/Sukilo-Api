@@ -37,6 +37,11 @@ class VendorInvitation(Base):
         nullable=True,
     )
     token_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    staff_role_code: Mapped[str | None] = mapped_column(ForeignKey("iam.role.code"))
+    review_status: Mapped[str | None] = mapped_column(String(24))
+    review_reason: Mapped[str | None] = mapped_column(String(500))
+    submission_revision: Mapped[int] = mapped_column(default=0, server_default=text("0"))
+    evidence_storage_key: Mapped[str | None] = mapped_column(ForeignKey("vendor.private_staff_proof.storage_key"))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     accepted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),

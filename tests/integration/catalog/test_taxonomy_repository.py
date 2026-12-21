@@ -87,7 +87,7 @@ def test_country_enablement_and_brand_link_stay_scoped(session: Session) -> None
     vendor = _insert_vendor(session, owner_id)
     _approved_country(session, vendor.vendor_id, nepal)
     _assign(session, admin_id, "SUPER_ADMIN", None, None)
-    _assign(session, reviewer_id, "COUNTRY_OPERATIONS", nepal, None)
+    _assign(session, reviewer_id, "COUNTRY_CATALOG_MODERATOR", nepal, None)
     _assign(session, owner_id, "VENDOR_OWNER", nepal, vendor.vendor_id)
     service = _service(session)
     with pytest.raises(CatalogServiceError) as denied:

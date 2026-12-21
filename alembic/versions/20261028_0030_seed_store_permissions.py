@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-from app.modules.access.catalog import PERMISSIONS, ROLES, ROLE_PERMISSIONS
+from app.modules.access.catalog import PERMISSIONS, ROLES
 
 revision: str = "20261028_0030"
 down_revision: str | Sequence[str] | None = "20261028_0029"
@@ -68,7 +68,11 @@ def upgrade() -> None:
             "role_id": role_ids[role_code],
             "permission_id": permission_ids[permission_code],
         }
-        for role_code, permission_codes in ROLE_PERMISSIONS.items()
+        for role_code, permission_codes in {
+            "SUPER_ADMIN": NEW_PERMISSION_CODES,
+            "VENDOR_OWNER": ("vendor.store.write", "vendor.warehouse.write"),
+            "COUNTRY_OPERATIONS": ("vendor.payout.verify",),
+        }.items()
         for permission_code in permission_codes
         if permission_code in NEW_PERMISSION_CODES
     ]

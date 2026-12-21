@@ -180,6 +180,30 @@ class AssignmentRepository:
         )
         return list(self.db.scalars(statement))
 
+    def has_country_admin_scope(
+        self, user_id: UUID, country_id: UUID, now: datetime, *, role_code: str = "COUNTRY_ADMIN",
+    ) -> bool:
+        """Check for an active country role assignment in the exact market."""
+        return self.country_assignment_id(user_id, country_id, now, role_code) is not None
+
+    def country_assignment_id(self, user_id: UUID, country_id: UUID, now: datetime, role_code: str) -> UUID | None:
+        """Find the active assignment for a role in one exact market."""
+        statement = (
+            select(UserRoleAssignment.assignment_id)
+            .join(Role, Role.role_id == UserRoleAssignment.role_id)
+            .where(
+                Role.code == role_code, Role.status == RoleStatus.ACTIVE,
+                UserRoleAssignment.user_id == user_id,
+                UserRoleAssignment.scope_type == ScopeType.COUNTRY,
+                UserRoleAssignment.country_id == country_id,
+                UserRoleAssignment.revoked_at.is_(None),
+                or_(UserRoleAssignment.valid_from.is_(None), UserRoleAssignment.valid_from <= now),
+                or_(UserRoleAssignment.valid_to.is_(None), UserRoleAssignment.valid_to > now),
+            )
+            .limit(1)
+        )
+        return self.db.scalar(statement)
+
     def get_role_by_code_for_update(self, code: str) -> Role | None:
         """Lock and return a role by stable code."""
         statement = select(Role).where(Role.code == code).with_for_update()

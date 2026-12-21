@@ -32,7 +32,7 @@ class UserAccount(Base):
     __tablename__ = "user_account"
     __table_args__ = (
         CheckConstraint(
-            "portal IN ('customer', 'vendor')", name="ck_user_account_portal",
+            "portal IN ('customer', 'vendor', 'staff')", name="ck_user_account_portal",
         ),
         CheckConstraint(
             "status IN ('PENDING', 'ACTIVE', 'SUSPENDED', 'CLOSED')",
